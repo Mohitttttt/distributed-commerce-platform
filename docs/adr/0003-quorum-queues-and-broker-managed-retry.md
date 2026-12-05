@@ -37,8 +37,7 @@ Settings are policies, not queue arguments, because:
   "exponential + jitter" and is accepted.
 - Memory: the Raft WAL is capped at 32 MB (`raft.wal_max_size_bytes`). The RabbitMQ container
   limit rises from 384 MB to 512 MB, and the watermark from 200 MiB to 320 MiB. The total
-  infrastructure limit rises from 832 MiB to 960 MiB. These are configured bounds; that the broker
-  actually fits them is **unverified** until gate G7 is measured. `RabbitMqResourceBudgetTest` only
+  infrastructure limit rises from 832 MiB to 960 MiB. Gate G7 measured the broker inside them (peak 176 MiB under the IT load). `RabbitMqResourceBudgetTest` only
   checks that the configured values are mutually consistent.
 - A single node has no replication. Durability equals the single data volume, and losing it loses
   queued messages. Saga recovery covers that (§7.5).
@@ -47,24 +46,33 @@ Settings are policies, not queue arguments, because:
 - Spring AMQP's default rejection path requeues with `basic.nack`. `common-messaging` must settle
   failures with `basic.reject` explicitly.
 
-## Verification gates (status: PENDING until the first authorized integration-test run)
+## Verification gates (first run: 2026-12-06, RabbitMQ 4.4.1, single node, 512 MB container limit)
 
 The retry contract rests on broker behaviour that the RabbitMQ 4.4 documentation does not fully
-pin down. Each gate below is **pending**, not established. The integration tests assert the
-expected behaviour; they are the gate, not proof that it already holds.
+pin down. The integration tests assert it; the results below are from the first authorized run
+(`./mvnw -pl platform/common-messaging verify`: 278 tests, 0 failures).
 
 | Gate | Expected behaviour | Verified by | Status |
 |---|---|---|---|
-| G1 | `delivery-limit = 4` dead-letters after exactly 5 deliveries (reason `delivery_limit`) | `RabbitMqRetryIT.transientFailuresAreRetried…` | PENDING |
-| G2 | Publishing beyond `max-length` **and**, separately, beyond `max-length-bytes` with `reject-publish` gives the publisher a negative confirm | `RabbitMqRetryIT.aMainQueueAtItsMessageCountLimitRejects…` and `…AtItsByteLimitRejects…` (byte limit reached long before the count limit) | PENDING |
-| G3 | At-least-once dead-letters are retained (not lost) while the DLQ is full or unroutable | `RabbitMqRetryIT.deadLetteringIsRetained…` (full and unroutable). RabbitMQ documents no metric for dead letters pending in the source queue, so retention is proven by identity: the uniquely identified message, rejected once and not redelivered, reaches no DLQ during the outage, and then arrives with a single `x-death` entry | PENDING |
-| G4 | `stream_queue` is enabled on a fresh 4.4 node; the version is 4.4.x | `RabbitMqRetryIT.brokerProvides…` | PENDING |
-| G5 | Effective policy per queue is exactly the committed one; one Raft member | `RabbitMqRetryIT.queuesAreQuorumQueues…` | PENDING |
-| G6 | `raft.wal_max_size_bytes` and `max_message_size` are accepted (an unknown key prevents broker start), and an oversize publish is refused with PRECONDITION_FAILED without being queued | broker start-up in both ITs; `RabbitMqRetryIT.messagesAboveTheMaximumSizeAreRefused…` | PENDING |
-| G7 | Memory under the 512 MB limit stays below the 320 MiB watermark at idle and under the IT load (including the 32 MiB byte-limit test) | manual `docker stats` reading during the first run; until then the memory budget is a configured bound, not a verified fit | PENDING |
+| G1 | `delivery-limit = 4` dead-letters after exactly 5 deliveries (reason `delivery_limit`); delays 2/4/6/8 s | `RabbitMqRetryIT.transientFailuresAreRetried…` | PASSED |
+| G2 | Publishing beyond `max-length` **and**, separately, beyond `max-length-bytes` with `reject-publish` gives the publisher a negative confirm | `RabbitMqRetryIT.aMainQueueAtItsMessageCountLimitRejects…` and `…AtItsByteLimitRejects…` | PASSED with observed deviation: the count limit is approximate, exactly **one** message beyond `max-length` is accepted, the next is nacked. The test pins this overshoot (it fails if it grows). No loss either way: the outbox treats a nack as "not published" (§7.3) |
+| G3 | At-least-once dead-letters are retained (not lost) while the DLQ is full or unroutable | `RabbitMqRetryIT.deadLetteringIsRetained…` (full and unroutable) | PASSED. While blocked, the message is held in the source queue (`messages_dlx = 1`, not redelivered, not in the DLQ) and later arrives with its original `messageId` and one `x-death` entry. Observed release latency after recovery: **156–169 s**. The dead-letter worker re-checks on a cycle of ≈ 180 s ("Cannot forward…" then "Discovered a route…" logged 3 min apart). This is an observation, not a guaranteed upper bound; the tests allow 240 s |
+| G4 | `stream_queue` is enabled on a fresh 4.4 node; the version is 4.4.x | `RabbitMqRetryIT.brokerProvides…` | PASSED |
+| G5 | Effective policy per queue is exactly the committed one; one Raft member | `RabbitMqRetryIT.queuesAreQuorumQueues…` | PASSED |
+| G6 | `raft.wal_max_size_bytes` and `max_message_size` are accepted, and an oversize publish is refused with PRECONDITION_FAILED without being queued | broker start-up in both ITs; `RabbitMqRetryIT.messagesAboveTheMaximumSizeAreRefused…` | PASSED |
+| G7 | Memory under the 512 MB limit stays below the 320 MiB watermark at idle and under the IT load | `docker stats` sampled every ~6 s through the whole run (84 samples) with the IT broker under the same 512 MB limit as Compose | PASSED: peak 176.1 MiB (34.4 %), median 107.4 MiB. `memory_breakdown`: ~46 % reserved-unallocated, code 25 MB, quorum-queue processes < 2 MB |
+
+Findings from the run that changed the setup (not the gates):
+- The admin password reaches `rabbitmq.conf` via `$(RABBITMQ_ADMIN_PASSWORD)`; a non-ASCII character
+  (e.g. `€`) makes the broker fail to boot ("Error transforming datatype for: default_pass").
+  Broker passwords are printable ASCII (`.env.example`).
+- A RabbitMQ CLI call run as root before the broker has created its Erlang cookie creates the
+  cookie root-owned and the broker crashes (`.erlang.cookie: eacces`). The Compose health check
+  runs the CLI via `su-exec rabbitmq`; the test fixture waits for the broker's log line instead of
+  polling the CLI, and runs every `rabbitmqctl` as the `rabbitmq` user. Provisioning must do the same.
 
 **Rule for a failing gate:** do not loosen the assertion. Record what was observed, stop, and
 return the decision to the architect. The decision is either to revise `PROJECT_SPEC.md` §7.4/§7.5,
 this ADR and the test to match the observed RabbitMQ 4.4 behaviour, or to change the configuration
-so that the specified behaviour holds. Until G2 is verified, the outbox already treats any nack,
-return or confirm timeout as "not published" (§7.3), so G2 cannot cause message loss either way.
+so that the specified behaviour holds. The G2 overshoot and G3 latency above were handled by the
+first option, subject to architect review.

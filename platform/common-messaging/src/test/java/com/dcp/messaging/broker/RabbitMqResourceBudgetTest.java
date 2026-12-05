@@ -14,8 +14,8 @@ import org.junit.jupiter.api.Test;
  * §7.5, §13). It ties the RabbitMQ container limit in Compose to the broker's memory watermark, Raft
  * WAL cap and message-size/byte limits, so a change to one cannot silently invalidate the others.
  *
- * <p><strong>This is arithmetic, not evidence that the broker fits its limit.</strong> Actual memory
- * use is unverified until gate G7 (ADR-0003) is measured under the integration-test load.
+ * <p><strong>This is arithmetic, not evidence that the broker fits its limit.</strong> The evidence is
+ * gate G7 (ADR-0003): {@code docker stats} measured under the integration-test load.
  */
 class RabbitMqResourceBudgetTest {
 
@@ -33,6 +33,7 @@ class RabbitMqResourceBudgetTest {
         long walMax = brokerSetting("raft.wal_max_size_bytes");
 
         assertThat(containerLimit).isEqualTo(EXPECTED_CONTAINER_LIMIT);
+        assertThat(RabbitMqBroker.MEMORY_LIMIT_BYTES).as("integration-test broker limit").isEqualTo(containerLimit);
         assertThat(watermark).isEqualTo(EXPECTED_WATERMARK);
         assertThat(walMax).isEqualTo(EXPECTED_WAL_MAX);
 

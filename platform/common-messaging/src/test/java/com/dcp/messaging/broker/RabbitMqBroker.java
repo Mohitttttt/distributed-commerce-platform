@@ -41,6 +41,8 @@ final class RabbitMqBroker {
     static final int MANAGEMENT_PORT = 15672;
     private static final String TOPOLOGY_IN_CONTAINER = "/tmp/dcp/topology.json";
     private static final int READABLE_BY_ALL = 0644;
+    /** Same hard limit as the rabbitmq service in docker-compose.yml (gate G7 measures under it). */
+    static final long MEMORY_LIMIT_BYTES = 512L * 1024 * 1024;
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private final GenericContainer<?> container;
@@ -54,6 +56,9 @@ final class RabbitMqBroker {
         this.accessControl = BrokerDefinitions.loadAccessControl();
         this.container = new GenericContainer<>(DockerImageName.parse(RabbitMqTestImage.IMAGE))
                 .withExposedPorts(AMQP_PORT, MANAGEMENT_PORT)
+                .withCreateContainerCmdModifier(cmd -> cmd.getHostConfig()
+                        .withMemory(MEMORY_LIMIT_BYTES)
+                        .withMemorySwap(MEMORY_LIMIT_BYTES))
                 // Consumed by $(VAR) interpolation inside the committed rabbitmq.conf.
                 .withEnv("RABBITMQ_ADMIN_USER", adminUser)
                 .withEnv("RABBITMQ_ADMIN_PASSWORD", adminPassword)
@@ -63,7 +68,10 @@ final class RabbitMqBroker {
                 .withCopyFileToContainer(
                         MountableFile.forHostPath(RepositoryFiles.topologyFile(), READABLE_BY_ALL),
                         TOPOLOGY_IN_CONTAINER)
-                .waitingFor(Wait.forSuccessfulCommand("rabbitmq-diagnostics -q check_port_connectivity")
+                // Never poll with the CLI during boot: `docker exec` runs as root with HOME=/var/lib/rabbitmq,
+                // so an early CLI call creates .erlang.cookie owned by root and the broker (user rabbitmq)
+                // then fails with "eacces" (reproduced 2026-12-06). Wait for the broker's own log line.
+                .waitingFor(Wait.forLogMessage(".*Server startup complete.*", 1)
                         .withStartupTimeout(Duration.ofMinutes(3)));
     }
 
@@ -192,11 +200,13 @@ final class RabbitMqBroker {
 
     /**
      * Random password that also exercises the characters most likely to be damaged on the
-     * provisioning path: shell metacharacters, quotes, a space and a non-ASCII character.
+     * provisioning path: shell metacharacters, quotes and a space. Printable ASCII only: RabbitMQ
+     * 4.4 fails to boot when {@code default_pass} (interpolated into rabbitmq.conf) contains a
+     * character above U+00FF (observed: "Error transforming datatype for: default_pass").
      */
     private static String randomPassword() {
         byte[] bytes = new byte[18];
         RANDOM.nextBytes(bytes);
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes) + "$ 'q\"€!";
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes) + "$ 'q\"!";
     }
 }

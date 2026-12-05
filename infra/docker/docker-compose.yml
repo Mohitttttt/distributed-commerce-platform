@@ -105,8 +105,10 @@ services:
       - backend
     healthcheck:
       # Stage-1 check from the RabbitMQ monitoring guide. Each probe starts a short-lived CLI VM,
-      # so the steady-state interval is kept long.
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      # so the steady-state interval is kept long. It must run as the rabbitmq user (su-exec):
+      # health checks run as root with HOME=/var/lib/rabbitmq, and a root CLI call before the broker
+      # has created its Erlang cookie creates it root-owned, which crashes the broker with "eacces".
+      test: ["CMD", "su-exec", "rabbitmq", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 30s
       timeout: 15s
       retries: 5

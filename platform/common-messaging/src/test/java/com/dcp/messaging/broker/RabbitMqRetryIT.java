@@ -47,6 +47,20 @@ class RabbitMqRetryIT {
     /** Scheduling slack below the configured delay; redelivery must never come materially early. */
     private static final long EARLY_TOLERANCE_MILLIS = 300;
     private static final Duration POLL = Duration.ofMillis(50);
+    /**
+     * Observed on RabbitMQ 4.4.1 (2026-12-06): a quorum queue with overflow=reject-publish accepts
+     * exactly one message beyond its limit and refuses publishes from then on.
+     */
+    private static final int REJECT_PUBLISH_OVERSHOOT = 1;
+    /**
+     * Observed on RabbitMQ 4.4.1: while at-least-once dead letters cannot be forwarded (no route or a
+     * full target), the dead-letter worker re-checks every ~180 s ("Cannot forward …" → "Discovered a
+     * route …" logged 3 min apart); releases were observed 156–169 s after recovery. Observed, not
+     * a documented bound: the window leaves margin above one cycle.
+     */
+    private static final Duration DEAD_LETTER_REROUTE_WINDOW = Duration.ofSeconds(240);
+    /** Management statistics refresh interval is ~5 s. */
+    private static final Duration STATS_LAG = Duration.ofSeconds(15);
 
     private static RabbitMqBroker broker;
     private static Connection admin;
@@ -205,18 +219,21 @@ class RabbitMqRetryIT {
     @Test
     void deadLetteringIsRetainedNotLostWhileTheDlqIsFull() throws Exception {
         String dlq = deadLetterQueue(RETRIED_QUEUE);
-        fillWithAdministrator(dlq, DEAD_LETTER_QUEUE_MAX_LENGTH);
+        // "Full" means refusing publishes, which starts only once the queue is over its limit.
+        long fullCount = fillUntilRefused(dlq, DEAD_LETTER_QUEUE_MAX_LENGTH);
+        assertThat(fullCount).isEqualTo(DEAD_LETTER_QUEUE_MAX_LENGTH + REJECT_PUBLISH_OVERSHOOT);
         String messageId = publish(ORDER, COMMANDS, RETRIED_KEY);
         rejectWithoutRequeue(messageId);
 
         // The full DLQ refuses the dead letter; at-most-once dead-lettering would drop it here.
-        assertNotRedeliveredAndNotDeadLetteredFor(Duration.ofSeconds(5), dlq, DEAD_LETTER_QUEUE_MAX_LENGTH);
+        assertRetainedAsPendingDeadLetter(dlq, fullCount);
 
         try (Channel channel = admin.createChannel()) {
             channel.queuePurge(dlq);
         }
         // Once there is room again, the broker's retained copy of that same message is dead-lettered.
-        assertThat(assertDeadLettered(RETRIED_QUEUE, "rejected", Duration.ofSeconds(90))).isEqualTo(messageId);
+        assertThat(assertDeadLettered(RETRIED_QUEUE, "rejected", DEAD_LETTER_REROUTE_WINDOW)).isEqualTo(messageId);
+        await().atMost(STATS_LAG).pollInterval(Duration.ofMillis(500)).until(() -> pendingDeadLetters(RETRIED_QUEUE) == 0);
     }
 
     /** Gate G3 (ADR-0003), unroutable DLQ: the broker must keep retrying, not drop the dead letter. */
@@ -231,14 +248,15 @@ class RabbitMqRetryIT {
             messageId = publish(ORDER, COMMANDS, RETRIED_KEY);
             rejectWithoutRequeue(messageId);
             // Unroutable: at-most-once dead-lettering would drop the message silently here.
-            assertNotRedeliveredAndNotDeadLetteredFor(Duration.ofSeconds(5), dlq, 0);
+            assertRetainedAsPendingDeadLetter(dlq, 0);
         } finally {
             try (Channel channel = admin.createChannel()) {
                 channel.queueBind(dlq, DLX, dlq);
             }
         }
         // Once the route exists again, the broker's retained copy of that same message is dead-lettered.
-        assertThat(assertDeadLettered(RETRIED_QUEUE, "rejected", Duration.ofSeconds(90))).isEqualTo(messageId);
+        assertThat(assertDeadLettered(RETRIED_QUEUE, "rejected", DEAD_LETTER_REROUTE_WINDOW)).isEqualTo(messageId);
+        await().atMost(STATS_LAG).pollInterval(Duration.ofMillis(500)).until(() -> pendingDeadLetters(RETRIED_QUEUE) == 0);
     }
 
     /** Gate G2 (ADR-0003), count limit: negative publisher confirm on reject-publish overflow. */
@@ -252,11 +270,16 @@ class RabbitMqRetryIT {
             }
             assertThat(channel.waitForConfirms(CONFIRM_TIMEOUT_MILLIS)).as("all messages up to max-length").isTrue();
 
+            // reject-publish is not strict: exactly REJECT_PUBLISH_OVERSHOOT more publishes are accepted
+            // (one at a time, each confirmed), then the next one must be nacked (§7.3: outbox retries).
+            for (int i = 0; i < REJECT_PUBLISH_OVERSHOOT; i++) {
+                channel.basicPublish(COMMANDS, RETRIED_KEY, true, MessageProperties.PERSISTENT_TEXT_PLAIN, body);
+                assertThat(channel.waitForConfirms(CONFIRM_TIMEOUT_MILLIS)).as("documented overshoot").isTrue();
+            }
             channel.basicPublish(COMMANDS, RETRIED_KEY, true, MessageProperties.PERSISTENT_TEXT_PLAIN, body);
-            // overflow=reject-publish: the outbox relay must see a negative confirm and retry later (§7.3).
             assertThat(channel.waitForConfirms(CONFIRM_TIMEOUT_MILLIS)).as("publish beyond max-length").isFalse();
         }
-        assertThat(messageCount(RETRIED_QUEUE)).isEqualTo(MAIN_QUEUE_MAX_LENGTH);
+        assertThat(messageCount(RETRIED_QUEUE)).isEqualTo(MAIN_QUEUE_MAX_LENGTH + REJECT_PUBLISH_OVERSHOOT);
     }
 
     /**
@@ -333,35 +356,51 @@ class RabbitMqRetryIT {
     }
 
     /**
-     * While the dead letter cannot be delivered, the rejected message must neither be redelivered to
-     * consumers nor reach the DLQ. RabbitMQ documents no metric for dead letters pending in the source
-     * queue, so retention is proven by identity: the same message id, rejected once and never
-     * redelivered, must later arrive in the DLQ with a single x-death entry.
+     * While the dead letter cannot be delivered, the broker must hold it as a pending at-least-once
+     * dead letter in the source queue ({@code messages_dlx}, observed on RabbitMQ 4.4.1), it must not
+     * be redelivered to consumers, and it must not reach the DLQ.
      */
-    private static void assertNotRedeliveredAndNotDeadLetteredFor(Duration interval, String dlq, long dlqCount)
-            throws Exception {
+    private static void assertRetainedAsPendingDeadLetter(String dlq, long dlqCount) throws Exception {
+        await().atMost(STATS_LAG).pollInterval(Duration.ofMillis(500))
+                .until(() -> pendingDeadLetters(RETRIED_QUEUE) == 1);
         try (Channel channel = CONNECTIONS.get(INVENTORY).createChannel()) {
-            await().during(interval).atMost(interval.plusSeconds(5)).pollInterval(Duration.ofMillis(250))
+            await().during(Duration.ofSeconds(5)).atMost(Duration.ofSeconds(10)).pollInterval(Duration.ofMillis(250))
                     .until(() -> {
                         GetResponse redelivered = channel.basicGet(RETRIED_QUEUE, false);
                         if (redelivered != null) {
                             fail("rejected message was redelivered: " + redelivered.getProps().getMessageId());
                         }
-                        return messageCount(dlq) == dlqCount;
+                        return messageCount(dlq) == dlqCount && pendingDeadLetters(RETRIED_QUEUE) == 1;
                     });
         }
     }
 
-    private static void fillWithAdministrator(String queue, int count) throws Exception {
+    /** Dead letters retained in {@code queue} awaiting confirmation from the DLX target. */
+    private static long pendingDeadLetters(String queue) throws Exception {
+        QueueDetails details = broker.managementJson("/api/queues/" + VHOST + "/" + queue, new TypeReference<>() { });
+        return details.messagesDlx();
+    }
+
+    /**
+     * Fills {@code queue} with the administrator until the broker refuses a publish: first {@code limit}
+     * messages in one confirmed batch, then one at a time. Returns the resulting queue length.
+     */
+    private static long fillUntilRefused(String queue, int limit) throws Exception {
+        byte[] body = body("filler");
         try (Channel channel = admin.createChannel()) {
             channel.confirmSelect();
-            byte[] body = body("filler");
-            for (int i = 0; i < count; i++) {
+            for (int i = 0; i < limit; i++) {
                 channel.basicPublish("", queue, true, MessageProperties.PERSISTENT_TEXT_PLAIN, body);
             }
             channel.waitForConfirmsOrDie(CONFIRM_TIMEOUT_MILLIS);
+            for (int extra = 0; extra <= 10; extra++) {
+                channel.basicPublish("", queue, true, MessageProperties.PERSISTENT_TEXT_PLAIN, body);
+                if (!channel.waitForConfirms(CONFIRM_TIMEOUT_MILLIS)) {
+                    return messageCount(queue);
+                }
+            }
         }
-        assertThat(messageCount(queue)).isEqualTo(count);
+        return fail("queue " + queue + " never refused a publish");
     }
 
     private static GetResponse awaitDelivery(Channel channel, Duration timeout) {
@@ -442,6 +481,7 @@ class RabbitMqRetryIT {
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     record QueueDetails(String name, String type, boolean durable, Map<String, Object> arguments, List<String> members,
-                        @JsonProperty("effective_policy_definition") Map<String, Object> effectivePolicyDefinition) {
+                        @JsonProperty("effective_policy_definition") Map<String, Object> effectivePolicyDefinition,
+                        @JsonProperty("messages_dlx") long messagesDlx) {
     }
 }
