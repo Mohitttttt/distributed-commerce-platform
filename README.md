@@ -4,9 +4,11 @@ A Java 21 / Spring Boot microservices platform for placing, cancelling and refun
 **orchestrated sagas**, a **transactional outbox**, and **RabbitMQ quorum queues** with
 broker-managed retry, designed to run entirely on one **8 GB laptop** (Docker capped at 4 GB).
 
-> **Status: Phase 0 (Foundation) complete.** The infrastructure, messaging topology, broker
-> security and their verification are implemented and tested. The business services
-> (`services/*`) are skeletons; Phases 1–10 in [`PROJECT_SPEC.md`](PROJECT_SPEC.md) §16 build them.
+> **Status: Phases 0–1 complete.** Phase 0: infrastructure, messaging topology and broker
+> security, verified. Phase 1: the Identity service, the API gateway and service-to-service
+> security, each with integration tests on real PostgreSQL and Valkey. Catalog, Inventory,
+> Order, Payment and Notification are still skeletons; [`PROJECT_SPEC.md`](PROJECT_SPEC.md) §16
+> lists the remaining phases.
 
 ## Architecture
 
@@ -73,6 +75,13 @@ whole integration run, with the test broker under the same 512 MiB limit as Comp
 included filling a queue to its 32 MiB byte cap and another to its 20 000-message cap. The
 broker's memory watermark is 320 MiB; it was never approached.
 
+Phase 1 integration tests run under the same limits. Peaks sampled with `docker stats` every
+~2 s through the full Identity and gateway test runs: PostgreSQL **70 MiB** of 384 MiB, Valkey
+**4 MiB** of 64 MiB. A local smoke run of the packaged services against the Compose stack
+(register → login → `/users/me` → refresh → replayed refresh rejected, all through the gateway)
+measured Identity at **325 MiB** working set (`-Xmx256m`) and the gateway at **224 MiB**
+(`-Xmx192m`).
+
 ### Broker behaviour verified on RabbitMQ 4.4.1 (ADR-0003 gates)
 
 | Gate | Verified |
@@ -82,6 +91,22 @@ broker's memory watermark is 320 MiB; it was never approached.
 | G3 | Dead letters held, not lost, while the DLQ is full or unroutable; released ~160 s after recovery |
 | G4–G6 | Version and feature flags, effective policies, single Raft member, 128 KiB message cap enforced |
 | G7 | Memory well inside the container limit (above) |
+
+## Security (Phase 1)
+
+| Concern | Implementation | Verified by |
+|---|---|---|
+| User tokens | RS256 JWT (15 min) with `sub`, `roles`, `iss`, `aud=dcp-api`, `jti`; JWKS with `kid` rotation | `AuthFlowIT`, `SigningKeysTest` |
+| Refresh tokens | Opaque, SHA-256 at rest, 7 days of DB time; rotated on use; **reuse revokes the family** | `AuthFlowIT` |
+| Account lockout | 5 failures → 1, 2, 4 … 30 min, atomic SQL on DB time; row lock makes concurrent attempts exact | `AccountLockoutIT` (12 parallel attempts → exactly 5 counted) |
+| Login IP throttling | Valkey sliding window (Lua, server `TIME`); **stricter local fallback when Redis is down**, gauge `rate_limiter_fallback_active` | `LoginThrottleIT`, `RedisDownLoginProtectionIT` |
+| Service identities | OAuth2 client credentials at `/oauth2/token`; BCrypt-hashed secrets; scope ↔ audience binding; 5-min tokens | `ClientCredentialsIT` |
+| Token separation | User tokens rejected on `/internal/**`, service tokens rejected on user endpoints (`common-web`) | `SecurityMatrixTest` (12 token kinds × 4 endpoint kinds) |
+| Edge | Gateway validates JWTs via JWKS, strips spoofable headers, sets `X-Real-IP` and `X-Correlation-Id`, never routes `/internal/**` or `/oauth2/**`, token-bucket rate limits with local fallback, 1 MB body limit, CSP/nosniff/DENY headers, allow-listed CORS | `GatewayIT`, `GatewayRedisDownIT` |
+| Errors | RFC 9457 problem details with `correlationId` and `errors[]`; no internals leaked | `SecurityMatrixTest`, `GatewayIT` |
+
+Design choices (custom token endpoints instead of Spring Authorization Server, a WebFlux gateway,
+hand-written mappers) are recorded in [ADR-0004](docs/adr/0004-identity-token-endpoints-gateway-and-mapping.md).
 
 ## Quick start (Windows + Docker Desktop/WSL2, Linux, macOS)
 
@@ -98,10 +123,17 @@ cp .env.example infra/docker/.env   # then replace every <replace-me>
 docker compose -f infra/docker/docker-compose.yml up -d
 infra/docker/rabbitmq/provision.sh  # idempotent: topology, policies, per-service users
 
-# 4. Broker integration tests (Testcontainers; ~10 min, needs Docker)
-./mvnw -pl platform/common-messaging verify
+# 4. Integration tests (Testcontainers, needs Docker)
+./mvnw -pl services/identity-service,services/api-gateway -am verify   # Phase 1, ~2 min
+./mvnw -pl platform/common-messaging verify                            # broker gates, ~10 min
 
-# 5. Stop (keeps data volumes)
+# 5. Run Identity and the gateway locally against the Compose infrastructure
+infra/scripts/generate-jwt-keys.sh ../dcp-keys   # prints JWT_SIGNING_KEY_PATH/ID for the .env
+set -a; . infra/docker/.env; set +a
+IDENTITY_DB_URL=jdbc:postgresql://localhost:5432/identity_db ./mvnw -pl services/identity-service spring-boot:run
+IDENTITY_SERVICE_URL=http://localhost:8081 IDENTITY_ISSUER=http://identity-service:8081   IDENTITY_JWKS_URI=http://localhost:8081/.well-known/jwks.json ./mvnw -pl services/api-gateway spring-boot:run
+
+# 6. Stop (keeps data volumes)
 docker compose -f infra/docker/docker-compose.yml down
 ```
 
@@ -115,6 +147,7 @@ cannot starve Windows. Run the infrastructure alone (about 1 GB) while developin
 platform/   common-events, common-messaging, common-web, common-test, platform-bom
 services/   api-gateway, identity, catalog, inventory, order, payment, notification
 infra/docker/   Compose stack, Postgres init, RabbitMQ conf/topology/ACL/provisioning
+infra/scripts/  JWT signing-key generation (keys are written outside the repository)
 docs/adr/   architecture decision records
 ```
 
@@ -123,4 +156,5 @@ docs/adr/   architecture decision records
 - [`PROJECT_SPEC.md`](PROJECT_SPEC.md): full specification and delivery phases
 - [ADR-0001](docs/adr/0001-technology-versions-and-dependency-management.md) versions,
   [ADR-0002](docs/adr/0002-architecture-microservices-orchestrated-sagas.md) architecture,
-  [ADR-0003](docs/adr/0003-quorum-queues-and-broker-managed-retry.md) messaging
+  [ADR-0003](docs/adr/0003-quorum-queues-and-broker-managed-retry.md) messaging,
+  [ADR-0004](docs/adr/0004-identity-token-endpoints-gateway-and-mapping.md) identity, gateway and mapping

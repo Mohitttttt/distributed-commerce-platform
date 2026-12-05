@@ -16,6 +16,19 @@
     <name>DCP :: Common Test</name>
     <description>Shared Testcontainers configuration and test fixtures.</description>
 
-    <!-- Skeleton only (Phase 0.2). Dependencies are added in the phase that implements
-         this module; versions come from platform/platform-bom (no version literals). -->
+    <!-- Used by services with <scope>test</scope> only. -->
+    <dependencies>
+        <dependency>
+            <groupId>org.springframework.security</groupId>
+            <artifactId>spring-security-oauth2-jose</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-postgresql</artifactId>
+        </dependency>
+    </dependencies>
 </project>

@@ -1,0 +1,106 @@
+# Identity service (PROJECT_SPEC.md Â§4.2, Â§9). Secrets have no defaults: startup fails if they are
+# missing. Values come from infra/docker/.env (see .env.example).
+server:
+  port: 8081
+  shutdown: graceful
+  max-http-request-header-size: 16KB
+  tomcat:
+    max-swallow-size: 1MB
+
+spring:
+  application:
+    name: identity-service
+  threads:
+    virtual:
+      enabled: false
+  datasource:
+    url: ${IDENTITY_DB_URL:jdbc:postgresql://localhost:5432/identity_db}
+    username: ${IDENTITY_DB_USER}
+    password: ${IDENTITY_DB_PASSWORD}
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate.jdbc.time_zone: UTC
+  flyway:
+    enabled: true
+  data:
+    redis:
+      host: ${VALKEY_HOST:localhost}
+      port: ${VALKEY_PORT:6379}
+      password: ${VALKEY_PASSWORD}
+      timeout: 500ms
+      connect-timeout: 500ms
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
+
+dcp:
+  security:
+    issuer: ${IDENTITY_ISSUER:http://identity-service:8081}
+    service-name: identity-service
+    user-audience: dcp-api
+  identity:
+    issuer: ${IDENTITY_ISSUER:http://identity-service:8081}
+    access-token-ttl: 15m
+    refresh-token-ttl: 7d
+    service-token-ttl: 5m
+    bcrypt-strength: 12
+    client-ip-header: X-Real-IP
+    signing:
+      private-key-path: ${JWT_SIGNING_KEY_PATH}
+      key-id: ${JWT_SIGNING_KEY_ID}
+    lockout:
+      threshold: 5
+      base: 1m
+      max: 30m
+    throttle:
+      limit: 20
+      window: 1m
+      fallback-limit: 10
+      fallback-window: 1m
+      fallback-max-tracked-clients: 10000
+    bootstrap-admin:
+      email: ${IDENTITY_BOOTSTRAP_ADMIN_EMAIL:}
+      password: ${IDENTITY_BOOTSTRAP_ADMIN_PASSWORD:}
+    # Registered service identities (§9.2). A scope belongs to the service named by its first
+    # segment and may only be issued for that audience. Clients are added in the phase that
+    # introduces the internal endpoint they call (§4.3: Order -> Catalog batch read).
+    service-clients:
+      - client-id: order-service
+        secret: ${ORDER_SERVICE_CLIENT_SECRET}
+        scopes: catalog.products.read
+        audiences: catalog-service
+
+management:
+  endpoints:
+    access:
+      default: none
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      access: read-only
+      probes:
+        enabled: true
+    info:
+      access: read-only
+    prometheus:
+      access: read-only
+  metrics:
+    tags:
+      service: identity-service
+
+springdoc:
+  paths-to-match: /api/**
+  api-docs:
+    path: /v3/api-docs
+
+logging:
+  level:
+    root: INFO

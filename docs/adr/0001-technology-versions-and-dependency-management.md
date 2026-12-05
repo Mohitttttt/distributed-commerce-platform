@@ -137,17 +137,17 @@ These are **unresolved** and must not be added to a POM until verified against o
 
 | Item | Status | Needed by |
 |---|---|---|
-| springdoc-openapi exact version | Unresolved. springdoc README maps Boot 4.x → springdoc 3.x but names no exact version for Boot 4.2.x. | Phase 1 |
+| springdoc-openapi exact version | **Resolved (Phase 1, 2026-12-06): 3.2.1**, pinned in `platform-bom`. Evidence: Maven Central `maven-metadata.xml` lists 3.2.1 as the latest release (updated 2026-11-20), and the `springdoc-openapi` 3.2.1 parent POM declares `spring-boot-starter-parent` **4.2.0**, our exact Boot version. | Phase 1 |
 | Container image tags | **Store chosen (Valkey, see "Cache store")**; tags proposed in Phase 0.3: `postgres:18.7-alpine3.24`, `rabbitmq:4.4.1-management-alpine`, `valkey/valkey:9.2.1-alpine3.24`. Pinned in `infra/docker/docker-compose.yml` by tag **and** multi-platform OCI index digest, read from registry manifests (`docker buildx imagetools inspect`, no image pulled) on 2026-12-05: postgres `sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71`, rabbitmq `sha256:74a59d9520d8b80f11871ba942e8a63645050b6500b5b74c22475c91ac4ad089`, valkey `sha256:89a978dab433c98ba6dfcd06cb94a8adb57ccc465306d35e4e03bd3ce5083b66`. Not final until the Compose stack is verified healthy. | Phase 0.3 |
-| Valkey with Spring Data Redis / Lettuce | **Unverified:** Spring Data Redis 4.2 reference docs do not mention Valkey. Must be proven by a Testcontainers integration test against the Valkey image before Phase 1 relies on it. | Phase 1 |
+| Valkey with Spring Data Redis / Lettuce | **Proven in Phase 1** by the identity-service and api-gateway integration tests (Lettuce, Lua scripts, sorted sets) against `valkey/valkey:9.2.1-alpine3.24`. | Phase 1 |
 | Formatting / static-analysis tooling (e.g. Spotless, Checkstyle) and versions | Unresolved. Phase 0 exit includes "formatting/static checks". | Phase 0 (later step) |
 | Dependency vulnerability scanner (OWASP Dependency-Check or Trivy) | Unresolved. | Phase 9 (CI) |
 | JaCoCo coverage gate configuration | Plugin version comes from Boot if managed; to be confirmed when configured. | Phase 1+ |
 | Resilience4j | **Resolved locally:** managed by Spring Cloud 2026.0.0 (`resilience4j-core` 2.4.0, `spring-cloud-starter-circuitbreaker-resilience4j` 5.1.0). Do not pin separately. | Phase 2/4 |
 | jqwik (property-based testing) version | Unresolved (not managed by Boot or Cloud). | Phase 4/5 |
-| Spring Cloud Gateway starter | **Artifact resolved locally:** `spring-cloud-starter-gateway-server-webflux` 5.1.0 is managed. Choice between the WebFlux and WebMVC gateway server variants is deferred to the Phase 1 gateway ADR. | Phase 1 |
+| Spring Cloud Gateway starter | **Resolved (Phase 1): WebFlux variant** (`spring-cloud-starter-gateway-server-webflux` 5.1.0, managed). See ADR-0004. | Phase 1 |
 | OpenTelemetry approach (Q2) and versions | Open question in spec. | Phase 7 |
-| Mapping library (Q4) | Open question in spec. | Phase 1 |
+| Mapping library (Q4) | **Resolved (Phase 1): hand-written mappers**, no mapping library. See ADR-0004. | Phase 1 |
 | Spring Cloud compatibility table row for 2026.0.x | Re-check when spring.io updates the table. | Next ADR review |
 
 ## Cache store: Valkey instead of Redis (decided 2026-12-05, Phase 0.3)

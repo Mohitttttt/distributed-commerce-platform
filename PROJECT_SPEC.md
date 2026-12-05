@@ -1410,12 +1410,12 @@ CI may be introduced earlier (minimal build in Phase 0) at the human's discretio
 
 | # | Item | Status / default assumption |
 |---|---|---|
-| Q1 | Spring Boot / Spring Cloud exact versions | Open — latest stable compatible pair at Phase 0 start |
+| Q1 | Spring Boot / Spring Cloud exact versions | **Resolved** — Spring Boot 4.2.0 / Spring Cloud 2026.0.0 (ADR-0001) |
 | Q2 | Tracing: OTel Java agent vs Micrometer Tracing + OTel bridge | Open — default Micrometer Tracing bridge (lower memory, Boot-native) |
 | Q3 | Quorum vs classic queues | **Resolved** — §7.5 |
-| Q4 | Hand-written mappers vs MapStruct | Open — default hand-written |
+| Q4 | Hand-written mappers vs MapStruct | **Resolved** — hand-written mappers (ADR-0004) |
 | Q5 | Paid resources | **Resolved** — governed solely by the canonical Paid Resource Policy in §1.3 |
 | Q6 | Partial fulfillment of orders | Resolved — not supported; reservations are all-or-nothing |
-| Q7 | Token endpoint implementation (Spring Authorization Server vs minimal custom) | Open — decided by ADR in Phase 1 |
+| Q7 | Token endpoint implementation (Spring Authorization Server vs minimal custom) | **Resolved** — minimal custom endpoints, client-credentials grant only (ADR-0004) |
 
 **Q5 — Paid Resource Policy:** See §1.3. That section is the single source of truth; this question adds no separate policy.

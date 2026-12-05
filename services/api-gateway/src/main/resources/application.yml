@@ -1,0 +1,96 @@
+# API gateway (PROJECT_SPEC.md §4.1). Downstream URLs default to the Compose/Kubernetes service
+# names; only /api/v1/** is routed. /internal/** and /oauth2/** are never routed.
+server:
+  port: 8080
+  shutdown: graceful
+  max-http-request-header-size: 16KB
+
+spring:
+  application:
+    name: api-gateway
+  main:
+    web-application-type: reactive
+  data:
+    redis:
+      host: ${VALKEY_HOST:localhost}
+      port: ${VALKEY_PORT:6379}
+      password: ${VALKEY_PASSWORD}
+      timeout: 500ms
+      connect-timeout: 500ms
+  cloud:
+    gateway:
+      server:
+        webflux:
+          # Edge filters set X-Real-IP / X-Correlation-Id themselves; do not append X-Forwarded-*.
+          x-forwarded:
+            enabled: false
+          forwarded:
+            enabled: false
+          httpclient:
+            connect-timeout: 2000
+            response-timeout: 10s
+          default-filters:
+            - name: RequestSize
+              args:
+                maxSize: 1MB
+            - RemoveRequestHeader=Cookie
+          routes:
+            - id: identity
+              uri: ${IDENTITY_SERVICE_URL:http://identity-service:8081}
+              predicates:
+                - Path=/api/v1/auth/**,/api/v1/users/**,/api/v1/admin/users/**
+            - id: catalog
+              uri: ${CATALOG_SERVICE_URL:http://catalog-service:8082}
+              predicates:
+                - Path=/api/v1/products,/api/v1/products/**,/api/v1/categories,/api/v1/categories/**
+            - id: inventory
+              uri: ${INVENTORY_SERVICE_URL:http://inventory-service:8083}
+              predicates:
+                - Path=/api/v1/inventory/**
+            - id: order
+              uri: ${ORDER_SERVICE_URL:http://order-service:8084}
+              predicates:
+                - Path=/api/v1/orders,/api/v1/orders/**
+            - id: payment
+              uri: ${PAYMENT_SERVICE_URL:http://payment-service:8085}
+              predicates:
+                - Path=/api/v1/payments/**
+
+dcp:
+  gateway:
+    issuer: ${IDENTITY_ISSUER:http://identity-service:8081}
+    jwk-set-uri: ${IDENTITY_JWKS_URI:http://identity-service:8081/.well-known/jwks.json}
+    user-audience: dcp-api
+    cors-allowed-origins: ${GATEWAY_CORS_ALLOWED_ORIGINS:}
+    rate-limit:
+      api:
+        capacity: 100
+        refill-per-second: 50
+      auth:
+        capacity: 10
+        refill-per-second: 0.2
+      fallback-api:
+        capacity: 100
+        refill-per-second: 50
+      fallback-auth:
+        capacity: 5
+        refill-per-second: 0.1
+      fallback-max-tracked-keys: 10000
+
+management:
+  endpoints:
+    access:
+      default: none
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      access: read-only
+    info:
+      access: read-only
+    prometheus:
+      access: read-only
+  metrics:
+    tags:
+      service: api-gateway
