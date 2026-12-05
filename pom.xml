@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Root aggregator and parent for all modules (AGENTS.md §3).
+  Versions are NOT declared here: they come from platform/platform-bom (ADR-0001).
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.dcp</groupId>
+        <artifactId>platform-bom</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+        <relativePath>platform/platform-bom/pom.xml</relativePath>
+    </parent>
+
+    <artifactId>dcp-parent</artifactId>
+    <packaging>pom</packaging>
+
+    <name>DCP :: Parent</name>
+    <description>Distributed Commerce &amp; Order Management Platform — root aggregator and parent.</description>
+
+    <modules>
+        <!-- Platform: contracts and cross-cutting plumbing only (no domain logic) -->
+        <module>platform/platform-bom</module>
+        <module>platform/common-events</module>
+        <module>platform/common-web</module>
+        <module>platform/common-messaging</module>
+        <module>platform/common-test</module>
+
+        <!-- Services -->
+        <module>services/api-gateway</module>
+        <module>services/identity-service</module>
+        <module>services/catalog-service</module>
+        <module>services/inventory-service</module>
+        <module>services/order-service</module>
+        <module>services/payment-service</module>
+        <module>services/notification-service</module>
+    </modules>
+
+    <build>
+        <plugins>
+            <!-- Fail fast on the wrong JDK or an old Maven (ADR-0001, policy 7).
+                 Plugin version is managed by spring-boot-starter-parent. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>enforce-build-environment</id>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <requireJavaVersion>
+                                    <version>[21,22)</version>
+                                    <message>This project requires Java 21 (Eclipse Temurin 21, ADR-0001).</message>
+                                </requireJavaVersion>
+                                <requireMavenVersion>
+                                    <version>[${dcp.minimum-maven.version},)</version>
+                                    <message>Use the Maven Wrapper (./mvnw or mvnw.cmd), pinned to Maven 3.10.2.</message>
+                                </requireMavenVersion>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+
+    <profiles>
+        <!-- End-to-end suites run only on request: ./mvnw -Pe2e verify (AGENTS.md §6) -->
+        <profile>
+            <id>e2e</id>
+            <modules>
+                <module>e2e-tests</module>
+            </modules>
+        </profile>
+    </profiles>
+</project>

@@ -1,0 +1,105 @@
+# =============================================================================
+# Distributed Commerce Platform — .gitignore
+# Governing documents (AGENTS.md, PROJECT_SPEC.md, CODEX_REVIEW.md) must never
+# be ignored; they are re-included explicitly at the end of this file.
+# =============================================================================
+
+# --- Secrets and credentials (AGENTS.md §9) ----------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.truststore
+*.crt
+*.der
+*.csr
+id_rsa*
+id_ecdsa*
+id_ed25519*
+*.gpg
+*.asc
+secrets/
+**/secrets/
+credentials.json
+*-credentials.json
+service-account*.json
+.netrc
+.npmrc
+settings-security.xml
+
+# --- Maven / Java build output ----------------------------------------------
+target/
+!.mvn/wrapper/maven-wrapper.properties
+.mvn/wrapper/maven-wrapper.jar
+.mvn/timing.properties
+pom.xml.tag
+pom.xml.releaseBackup
+pom.xml.versionsBackup
+pom.xml.next
+release.properties
+dependency-reduced-pom.xml
+buildNumber.properties
+.flattened-pom.xml
+*.class
+hs_err_pid*.log
+replay_pid*.log
+HELP.md
+
+# --- Generated artifacts -----------------------------------------------------
+build/
+out/
+bin/
+!**/src/**/bin/
+*.log
+logs/
+*.tmp
+*.bak
+*.swp
+*~
+node_modules/
+coverage/
+jacoco.exec
+
+# --- IDEs and editors --------------------------------------------------------
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.classpath
+.project
+.settings/
+.factorypath
+.apt_generated/
+.apt_generated_tests/
+.springBeans
+.sts4-cache/
+nbproject/
+nbbuild/
+nbdist/
+.nb-gradle/
+
+# --- Operating system files --------------------------------------------------
+.DS_Store
+Thumbs.db
+ehthumbs.db
+desktop.ini
+$RECYCLE.BIN/
+
+# --- Local infrastructure overrides ------------------------------------------
+docker-compose.override.yml
+infra/docker/docker-compose.override.yml
+infra/docker/data/
+*.local.yml
+*.local.yaml
+.wslconfig
+
+# --- Governing documents: never ignored --------------------------------------
+!/AGENTS.md
+!/PROJECT_SPEC.md
+!/CODEX_REVIEW.md

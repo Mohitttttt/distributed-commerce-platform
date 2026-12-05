@@ -1,0 +1,172 @@
+# =============================================================================
+# Distributed Commerce Platform: local infrastructure (PROJECT_SPEC.md §13, ADR-0001)
+#
+# Profiles:
+#   (default)       core infra: postgres, rabbitmq, valkey  (always started)
+#   services        Spring services, added from Phase 1 onward
+#   observability   OTel Collector / Prometheus / Grafana / Jaeger, added in Phase 7
+#   mail            Mailpit, added in Phase 6
+# Start only what you need, e.g. `docker compose -f infra/docker/docker-compose.yml up -d postgres`.
+#
+# Secrets: copy the repository-root `.env.example` to `infra/docker/.env` (git-ignored) and
+# replace every placeholder. Compose reads `.env` from this file's directory. Every secret is
+# required (`${VAR:?}`): there are no default credentials.
+#
+# Images are pinned by tag and by multi-platform index digest (verified against the registry
+# on 2026-12-05). Upgrade both together and record the change in ADR-0001.
+#
+# Memory budget (limits): postgres 384M + rabbitmq 384M + valkey 64M = 832M; WSL VM cap 4 GB.
+# Ports are published on 127.0.0.1 only: reachable from this machine, never from the LAN.
+# restart: "no" keeps the stack from silently consuming RAM whenever Docker Desktop starts.
+# =============================================================================
+name: dcp
+
+services:
+  postgres:
+    image: postgres:18.7-alpine3.24@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+    hostname: postgres
+    restart: "no"
+    environment:
+      POSTGRES_USER: ${POSTGRES_SUPERUSER:?set POSTGRES_SUPERUSER in infra/docker/.env}
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?set POSTGRES_SUPERUSER_PASSWORD in infra/docker/.env}
+      POSTGRES_DB: postgres
+      # Deterministic UTF-8 collation independent of the musl C library; SCRAM for TCP clients.
+      POSTGRES_INITDB_ARGS: --locale-provider=builtin --builtin-locale=C.UTF-8 --encoding=UTF8 --auth-host=scram-sha-256
+      # Consumed only by the init script (first start on an empty volume).
+      IDENTITY_DB_USER: ${IDENTITY_DB_USER:?}
+      IDENTITY_DB_PASSWORD: ${IDENTITY_DB_PASSWORD:?}
+      CATALOG_DB_USER: ${CATALOG_DB_USER:?}
+      CATALOG_DB_PASSWORD: ${CATALOG_DB_PASSWORD:?}
+      INVENTORY_DB_USER: ${INVENTORY_DB_USER:?}
+      INVENTORY_DB_PASSWORD: ${INVENTORY_DB_PASSWORD:?}
+      ORDER_DB_USER: ${ORDER_DB_USER:?}
+      ORDER_DB_PASSWORD: ${ORDER_DB_PASSWORD:?}
+      PAYMENT_DB_USER: ${PAYMENT_DB_USER:?}
+      PAYMENT_DB_PASSWORD: ${PAYMENT_DB_PASSWORD:?}
+      NOTIFICATION_DB_USER: ${NOTIFICATION_DB_USER:?}
+      NOTIFICATION_DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD:?}
+    command:
+      - postgres
+      - -c
+      - shared_buffers=96MB
+      - -c
+      - effective_cache_size=192MB
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - max_connections=50          # 6 services x Hikari max 5 = 30, plus tests/admin headroom
+      - -c
+      - max_wal_size=256MB
+    volumes:
+      # PostgreSQL 18+ images declare VOLUME /var/lib/postgresql (PGDATA=/var/lib/postgresql/18/docker).
+      - pg-data:/var/lib/postgresql
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5432:5432"
+    networks:
+      - backend
+    healthcheck:
+      # TCP (-h 127.0.0.1): the image's temporary init-time server listens on the Unix socket only,
+      # so this check cannot report healthy before init scripts have finished.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U \"$${POSTGRES_USER}\" -d postgres"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+      start_interval: 2s
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+          cpus: "1.0"
+
+  rabbitmq:
+    image: rabbitmq:4.4.1-management-alpine@sha256:74a59d9520d8b80f11871ba942e8a63645050b6500b5b74c22475c91ac4ad089
+    # Fixed hostname: the node name (rabbit@rabbitmq) and its data directory depend on it.
+    hostname: rabbitmq
+    restart: "no"
+    environment:
+      # Interpolated by RabbitMQ itself inside rabbitmq.conf ($(VAR) syntax).
+      RABBITMQ_ADMIN_USER: ${RABBITMQ_ADMIN_USER:?set RABBITMQ_ADMIN_USER in infra/docker/.env}
+      RABBITMQ_ADMIN_PASSWORD: ${RABBITMQ_ADMIN_PASSWORD:?set RABBITMQ_ADMIN_PASSWORD in infra/docker/.env}
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+      - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+    ports:
+      - "127.0.0.1:5672:5672"     # AMQP
+      - "127.0.0.1:15672:15672"   # management UI / HTTP API
+    networks:
+      - backend
+    healthcheck:
+      # Stage-1 check from the RabbitMQ monitoring guide. Each probe starts a short-lived CLI VM,
+      # so the steady-state interval is kept long.
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 30s
+      timeout: 15s
+      retries: 5
+      start_period: 90s
+      start_interval: 5s
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 512M   # quorum queues: 320MiB watermark + Raft WAL headroom (rabbitmq.conf, §13)
+          cpus: "1.0"
+
+  valkey:
+    image: valkey/valkey:9.2.1-alpine3.24@sha256:89a978dab433c98ba6dfcd06cb94a8adb57ccc465306d35e4e03bd3ce5083b66
+    hostname: valkey
+    restart: "no"
+    # Cache / rate-limit store only: never the sole store of security-critical state
+    # (PROJECT_SPEC.md §9.3), so persistence is off and there is no volume.
+    command:
+      - valkey-server
+      - --requirepass
+      - ${VALKEY_PASSWORD:?set VALKEY_PASSWORD in infra/docker/.env}
+      - --maxmemory
+      - 40mb
+      - --maxmemory-policy
+      - allkeys-lru
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+    environment:
+      # Lets valkey-cli in the health check authenticate without a password argument.
+      VALKEYCLI_AUTH: ${VALKEY_PASSWORD:?}
+    ports:
+      - "127.0.0.1:6379:6379"
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli ping | grep -q PONG"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+      start_interval: 2s
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+          cpus: "0.5"
+
+networks:
+  backend:
+    name: dcp-backend
+    driver: bridge
+
+volumes:
+  pg-data:
+    name: dcp-pg-data
+  rabbitmq-data:
+    name: dcp-rabbitmq-data

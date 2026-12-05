@@ -1,0 +1,195 @@
+{
+  "_comment": "Approved RabbitMQ access-control matrix (Phase 0.3). No secrets: passwords come from the named variables in infra/docker/.env. Regexes use RabbitMQ (unanchored search) semantics, so every pattern is explicitly anchored. Topic permissions are set explicitly for every application user on every exchange; read is ^$ because applications never bind.",
+  "vhost": "dcp",
+  "exchanges": [
+    "commerce.commands",
+    "commerce.replies",
+    "commerce.events",
+    "commerce.dlx"
+  ],
+  "administrator": {
+    "usernameVariable": "RABBITMQ_ADMIN_USER",
+    "passwordVariable": "RABBITMQ_ADMIN_PASSWORD",
+    "tags": [
+      "administrator"
+    ],
+    "permissions": {
+      "configure": ".*",
+      "write": ".*",
+      "read": ".*"
+    }
+  },
+  "forbiddenUsers": [
+    "guest"
+  ],
+  "applicationUsers": [
+    {
+      "name": "order-service",
+      "passwordVariable": "ORDER_RABBITMQ_PASSWORD",
+      "tags": [],
+      "permissions": {
+        "configure": "^$",
+        "write": "^commerce\\.(commands|events)$",
+        "read": "^order\\.replies\\.q$"
+      },
+      "topicPermissions": {
+        "commerce.commands": {
+          "write": "^(inventory\\.(reserve|commit|release|restock|fence)|payment\\.(authorize|capture|void|refund|fence))$",
+          "read": "^$"
+        },
+        "commerce.replies": {
+          "write": "^$",
+          "read": "^$"
+        },
+        "commerce.events": {
+          "write": "^order\\.(confirmed|rejected|cancelled|refunded|reconciliation-required)$",
+          "read": "^$"
+        },
+        "commerce.dlx": {
+          "write": "^$",
+          "read": "^$"
+        }
+      }
+    },
+    {
+      "name": "inventory-service",
+      "passwordVariable": "INVENTORY_RABBITMQ_PASSWORD",
+      "tags": [],
+      "permissions": {
+        "configure": "^$",
+        "write": "^commerce\\.replies$",
+        "read": "^inventory\\.(commands|events)\\.q$"
+      },
+      "topicPermissions": {
+        "commerce.commands": {
+          "write": "^$",
+          "read": "^$"
+        },
+        "commerce.replies": {
+          "write": "^order\\.inventory-(fenced|fence-rejected|reserved|reservation-failed|reservation-expired|committed|commit-failed|released|restocked|stale-command-rejected)$",
+          "read": "^$"
+        },
+        "commerce.events": {
+          "write": "^$",
+          "read": "^$"
+        },
+        "commerce.dlx": {
+          "write": "^$",
+          "read": "^$"
+        }
+      }
+    },
+    {
+      "name": "payment-service",
+      "passwordVariable": "PAYMENT_RABBITMQ_PASSWORD",
+      "tags": [],
+      "permissions": {
+        "configure": "^$",
+        "write": "^commerce\\.replies$",
+        "read": "^payment\\.commands\\.q$"
+      },
+      "topicPermissions": {
+        "commerce.commands": {
+          "write": "^$",
+          "read": "^$"
+        },
+        "commerce.replies": {
+          "write": "^order\\.payment-(fenced|fence-rejected|authorized|declined|captured|capture-failed|voided|void-rejected|refunded|refund-failed|stale-command-rejected)$",
+          "read": "^$"
+        },
+        "commerce.events": {
+          "write": "^$",
+          "read": "^$"
+        },
+        "commerce.dlx": {
+          "write": "^$",
+          "read": "^$"
+        }
+      }
+    },
+    {
+      "name": "catalog-service",
+      "passwordVariable": "CATALOG_RABBITMQ_PASSWORD",
+      "tags": [],
+      "permissions": {
+        "configure": "^$",
+        "write": "^commerce\\.events$",
+        "read": "^$"
+      },
+      "topicPermissions": {
+        "commerce.commands": {
+          "write": "^$",
+          "read": "^$"
+        },
+        "commerce.replies": {
+          "write": "^$",
+          "read": "^$"
+        },
+        "commerce.events": {
+          "write": "^catalog\\.product-(created|updated|archived)$",
+          "read": "^$"
+        },
+        "commerce.dlx": {
+          "write": "^$",
+          "read": "^$"
+        }
+      }
+    },
+    {
+      "name": "identity-service",
+      "passwordVariable": "IDENTITY_RABBITMQ_PASSWORD",
+      "tags": [],
+      "permissions": {
+        "configure": "^$",
+        "write": "^commerce\\.events$",
+        "read": "^$"
+      },
+      "topicPermissions": {
+        "commerce.commands": {
+          "write": "^$",
+          "read": "^$"
+        },
+        "commerce.replies": {
+          "write": "^$",
+          "read": "^$"
+        },
+        "commerce.events": {
+          "write": "^identity\\.user-registered$",
+          "read": "^$"
+        },
+        "commerce.dlx": {
+          "write": "^$",
+          "read": "^$"
+        }
+      }
+    },
+    {
+      "name": "notification-service",
+      "passwordVariable": "NOTIFICATION_RABBITMQ_PASSWORD",
+      "tags": [],
+      "permissions": {
+        "configure": "^$",
+        "write": "^$",
+        "read": "^notification\\.events\\.q$"
+      },
+      "topicPermissions": {
+        "commerce.commands": {
+          "write": "^$",
+          "read": "^$"
+        },
+        "commerce.replies": {
+          "write": "^$",
+          "read": "^$"
+        },
+        "commerce.events": {
+          "write": "^$",
+          "read": "^$"
+        },
+        "commerce.dlx": {
+          "write": "^$",
+          "read": "^$"
+        }
+      }
+    }
+  ]
+}

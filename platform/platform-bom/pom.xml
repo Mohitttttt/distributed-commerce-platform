@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Internal BOM: the single place where versions are pinned (PROJECT_SPEC.md §2,
+  AGENTS.md §4, ADR-0001). Module POMs must never declare version literals.
+
+  Chain: spring-boot-starter-parent (Boot-tested plugin + library versions)
+         -> platform-bom (this file: Boot, Cloud and internal versions)
+         -> root pom.xml (aggregator + shared build configuration)
+         -> modules
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <!-- Spring Boot version: ADR-0001 -->
+        <version>4.2.0</version>
+        <relativePath/>
+    </parent>
+
+    <groupId>com.dcp</groupId>
+    <artifactId>platform-bom</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+    <packaging>pom</packaging>
+
+    <name>DCP :: Platform BOM</name>
+    <description>Internal bill of materials pinning all platform versions (ADR-0001).</description>
+
+    <properties>
+        <!-- Java 21 LTS (Eclipse Temurin); Boot's parent maps this to maven.compiler.release -->
+        <java.version>21</java.version>
+        <!-- Spring Cloud release train officially linked to Boot 4.2.x: ADR-0001 -->
+        <spring-cloud.version>2026.0.0</spring-cloud.version>
+        <!-- Build guard: minimum Maven version (wrapper pins exactly 3.10.2) -->
+        <dcp.minimum-maven.version>3.10.2</dcp.minimum-maven.version>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
+    </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <!-- Spring Cloud release train -->
+            <dependency>
+                <groupId>org.springframework.cloud</groupId>
+                <artifactId>spring-cloud-dependencies</artifactId>
+                <version>${spring-cloud.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+
+            <!-- Internal platform modules -->
+            <dependency>
+                <groupId>com.dcp</groupId>
+                <artifactId>common-events</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.dcp</groupId>
+                <artifactId>common-web</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.dcp</groupId>
+                <artifactId>common-messaging</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.dcp</groupId>
+                <artifactId>common-test</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+
+            <!--
+              Unresolved / deferred (do not add until verified and recorded in ADR-0001):
+              springdoc-openapi, Resilience4j, jqwik, formatting/static-analysis plugins,
+              dependency vulnerability scanner.
+            -->
+        </dependencies>
+    </dependencyManagement>
+</project>

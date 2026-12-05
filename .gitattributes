@@ -1,0 +1,62 @@
+# =============================================================================
+# Line-ending policy. Overrides any local core.autocrlf setting, so every clone
+# (Windows, Linux CI, containers) gets the same bytes.
+# Default: normalise text to LF in the repository and in the working tree.
+# =============================================================================
+* text=auto eol=lf
+
+# --- Unix scripts and build files: always LF (must run in Linux containers/CI)
+mvnw            text eol=lf
+*.sh            text eol=lf
+*.bash          text eol=lf
+Dockerfile      text eol=lf
+*.dockerfile    text eol=lf
+
+# --- Source, configuration and documentation: LF
+*.java          text eol=lf diff=java
+*.kt            text eol=lf
+*.xml           text eol=lf
+*.properties    text eol=lf
+*.yml           text eol=lf
+*.yaml          text eol=lf
+*.json          text eol=lf
+*.sql           text eol=lf
+*.md            text eol=lf diff=markdown
+*.txt           text eol=lf
+*.http          text eol=lf
+*.env.example   text eol=lf
+.env.example    text eol=lf
+*.config        text eol=lf
+*.conf          text eol=lf
+*.html          text eol=lf diff=html
+*.css           text eol=lf diff=css
+*.js            text eol=lf
+*.mermaid       text eol=lf
+*.mmd           text eol=lf
+.gitattributes  text eol=lf
+.gitignore      text eol=lf
+.editorconfig   text eol=lf
+
+# --- Windows scripts: CRLF (cmd.exe requires it; PowerShell 5.1 convention)
+*.cmd           text eol=crlf
+*.bat           text eol=crlf
+*.ps1           text eol=crlf
+*.psm1          text eol=crlf
+*.psd1          text eol=crlf
+
+# --- Binary files: never converted or diffed as text
+*.jar           binary
+*.war           binary
+*.zip           binary
+*.gz            binary
+*.tgz           binary
+*.png           binary
+*.jpg           binary
+*.jpeg          binary
+*.gif           binary
+*.ico           binary
+*.pdf           binary
+*.woff          binary
+*.woff2         binary
+*.p12           binary
+*.jks           binary
