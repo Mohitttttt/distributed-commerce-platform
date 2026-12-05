@@ -10,9 +10,12 @@ import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
 
 /**
- * Static guard for the single-node quorum-queue memory budget (PROJECT_SPEC.md §7.5, §13). It ties
- * the RabbitMQ container limit in Compose to the broker's memory watermark and Raft WAL cap, so a
- * change to one cannot silently invalidate the others.
+ * Static consistency guard for the single-node quorum-queue memory configuration (PROJECT_SPEC.md
+ * §7.5, §13). It ties the RabbitMQ container limit in Compose to the broker's memory watermark, Raft
+ * WAL cap and message-size/byte limits, so a change to one cannot silently invalidate the others.
+ *
+ * <p><strong>This is arithmetic, not evidence that the broker fits its limit.</strong> Actual memory
+ * use is unverified until gate G7 (ADR-0003) is measured under the integration-test load.
  */
 class RabbitMqResourceBudgetTest {
 
@@ -38,6 +41,18 @@ class RabbitMqResourceBudgetTest {
         assertThat(watermark).isLessThanOrEqualTo(containerLimit * 65 / 100);
         // The in-memory WAL must fit well inside the watermark.
         assertThat(walMax * WAL_MEMORY_FACTOR).isLessThanOrEqualTo(watermark / 2);
+    }
+
+    @Test
+    void messageSizeIsCappedSoByteLimitsStillHoldAUsefulBacklog() throws IOException {
+        long maxMessageSize = brokerSetting("max_message_size");
+
+        assertThat(maxMessageSize).isEqualTo(MessagingContract.MAX_MESSAGE_SIZE_BYTES);
+        assertThat(MessagingContract.MAIN_QUEUE_MAX_LENGTH_BYTES / maxMessageSize).isGreaterThanOrEqualTo(256);
+        assertThat(MessagingContract.DEAD_LETTER_QUEUE_MAX_LENGTH_BYTES / maxMessageSize).isGreaterThanOrEqualTo(128);
+        long worstCaseQueuedBytes = MessagingContract.MAIN_QUEUES.size()
+                * ((long) MessagingContract.MAIN_QUEUE_MAX_LENGTH_BYTES + MessagingContract.DEAD_LETTER_QUEUE_MAX_LENGTH_BYTES);
+        assertThat(worstCaseQueuedBytes).as("PROJECT_SPEC.md §7.5: 240 MiB").isEqualTo(240L * MIB);
     }
 
     private static long rabbitMqContainerLimit() throws IOException {

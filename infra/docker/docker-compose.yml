@@ -15,7 +15,8 @@
 # Images are pinned by tag and by multi-platform index digest (verified against the registry
 # on 2026-12-05). Upgrade both together and record the change in ADR-0001.
 #
-# Memory budget (limits): postgres 384M + rabbitmq 384M + valkey 64M = 832M; WSL VM cap 4 GB.
+# Memory budget (limits, PROJECT_SPEC.md §13): postgres 384M + rabbitmq 512M + valkey 64M = 960M,
+# inside the governing 4 GB WSL VM cap (.wslconfig memory=4GB).
 # Ports are published on 127.0.0.1 only: reachable from this machine, never from the LAN.
 # restart: "no" keeps the stack from silently consuming RAM whenever Docker Desktop starts.
 # =============================================================================

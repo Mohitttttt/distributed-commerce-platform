@@ -1145,7 +1145,7 @@ Retries and dead-lettering are performed **by the broker**, never by an applicat
   - **Permanent:** `basic.reject` with `requeue=false`. The broker dead-letters immediately (`x-death` reason `rejected`).
   - `basic.nack` with `requeue=true` is **prohibited** for failure handling: since RabbitMQ 4.3 it does not increment `delivery-count`, so it never reaches the delivery limit. The shared consumer support in `common-messaging` must settle failures with `basic.reject` explicitly; framework defaults that requeue via `basic.nack` must not be used. (As a safeguard, `delayed-retry-type=all` still delays a nack-requeued message by the minimum delay, so a misbehaving consumer cannot hot-loop.)
   - A consumer crash or connection loss with unacknowledged deliveries also increments `delivery-count`, so a message that repeatedly crashes its consumer is eventually dead-lettered.
-- **Bounds (local defaults, §7.5 policies):** `delivery-limit = 4` (at most 5 deliveries, i.e. 4 delayed retries), `delayed-retry-min = 2000 ms`, `delayed-retry-max = 8000 ms`, giving retry delays of 2 s, 4 s, 6 s and 8 s (≈ 20 s in total) before the broker dead-letters the message with `x-death` reason `delivery_limit`. Backoff is **linear with a cap and without jitter** (broker-native); this is an accepted deviation from exponential backoff with jitter. Longer outages are covered by saga-level recovery, not by longer consumer retries.
+- **Bounds (local defaults, §7.5 policies):** `delivery-limit = 4` (expected: at most 5 deliveries, i.e. 4 delayed retries; pending verification gate G1, ADR-0003), `delayed-retry-min = 2000 ms`, `delayed-retry-max = 8000 ms`, giving retry delays of 2 s, 4 s, 6 s and 8 s (≈ 20 s in total) before the broker dead-letters the message with `x-death` reason `delivery_limit`. Backoff is **linear with a cap and without jitter** (broker-native); this is an accepted deviation from exponential backoff with jitter. Longer outages are covered by saga-level recovery, not by longer consumer retries.
 - **Dead-lettering is at-least-once:** the source queue keeps a dead-lettered message until the DLQ has confirmed it, so a missing, unroutable, or full DLQ delays dead-lettering instead of losing the message. Duplicates in a DLQ are possible; DLQ replay relies on the same consumer idempotency (§8.2).
 - Redelivery after a delay reorders messages within a queue; consumers must not assume ordering (§7.3).
 - Saga-level recovery (re-issue, status query, reconciliation) sits on top of consumer retries (§6.6), so a message parked in a DLQ never leaves an order silently stuck.
@@ -1165,11 +1165,14 @@ Reliability settings are applied by **administrator-only policies** (one per mai
 | `dead-letter-exchange` / `dead-letter-routing-key` | `commerce.dlx` / `<queue>.dlq` | — | Broker-managed parking |
 | `dead-letter-strategy` | `at-least-once` | — | No loss during dead-lettering |
 | `overflow` | `reject-publish` | `reject-publish` | Required for at-least-once; full queues push back on publishers instead of dropping |
-| `max-length` | 20 000 | 10 000 | Bounded memory/disk; overflow → publisher nack → outbox retry (§7.3) |
+| `max-length` | 20 000 | 10 000 | Bounds per-message metadata held in memory (≥ 32 B each); overflow → publisher nack (pending gate G2, ADR-0003) → outbox retry (§7.3) |
+| `max-length-bytes` | 32 MiB | 16 MiB | Bounds queued bytes on disk; whichever limit is hit first applies the same `reject-publish` back-pressure |
 | `delivery-limit` | 4 | `-1` (disabled) | Poison-message bound (§7.4). On DLQs a limit would silently delete parked messages because they have no DLX |
 | `delayed-retry-type` / `-min` / `-max` | `all` / 2000 ms / 8000 ms | — | Broker-native delayed retry (§7.4) |
 
-Required broker capabilities: RabbitMQ ≥ 4.3 (delayed retry; `basic.reject`-only delivery counting) and the `stream_queue` feature flag (at-least-once dead-lettering). The provisioning step and the messaging integration tests verify both, plus each queue's type and effective policy.
+**Message size is bounded.** The broker accepts messages of at most **128 KiB** (`max_message_size = 131072` in `rabbitmq.conf`); a larger publish is refused with a channel error, which is a permanent publish failure, not a retryable one. Producers therefore validate the serialized envelope size when writing the outbox row (§7.3) and fail that business transaction instead of creating an unpublishable row. With 128 KiB messages, every main queue still holds ≥ 256 and every DLQ ≥ 128 maximal messages before back-pressure. Worst-case queued bytes across all ten queues are 240 MiB of disk (5 × 32 MiB + 5 × 16 MiB); at-least-once dead-letters awaiting confirmation count toward the source queue's limits.
+
+Required broker capabilities: RabbitMQ ≥ 4.3 (delayed retry; `basic.reject`-only delivery counting) and the `stream_queue` feature flag (at-least-once dead-lettering). The provisioning step and the messaging integration tests verify both, plus each queue's type and effective policy. Broker behaviours this design relies on but that the RabbitMQ documentation does not fully specify are listed as **verification gates G1–G7 in ADR-0003**; they stay pending until the first authorized integration-test run, and a failing gate returns the decision to the architect rather than loosening a test.
 
 **Single-node reliability limits (local development, CI, single-node Kubernetes).** A one-member quorum queue tolerates **no** node failure and gives no availability benefit. It persists messages to disk before confirming them, but its durability is exactly that of the single data volume (`dcp-rabbitmq-data`; under Docker Desktop, a virtual disk inside the WSL2 VM). Losing or deleting that volume loses every queued and in-flight message, including messages whose outbox rows were already marked published. Such losses are not repaired by the broker; they are covered by saga deadlines, re-issue, and reconciliation (§6.6, §6.8). A multi-node deployment (Phase 10, optional) uses the same queues and policies with a group size of ≥ 3 nodes for replication.
 
@@ -1312,15 +1315,25 @@ Docker Compose with profiles: default (infra), `services`, `observability`, `mai
 | Component | Memory limit (target) | Notes |
 |---|---|---|
 | PostgreSQL (single instance, 6 DBs) | 384 MB | tuned `shared_buffers` ~64–128 MB, low `max_connections` |
-| RabbitMQ (management image, single node, quorum queues) | 512 MB | `vm_memory_high_watermark.absolute` 320 MiB; `raft.wal_max_size_bytes` 32 MB (§7.5) |
-| Redis | 64 MB | `maxmemory` + `allkeys-lru` |
+| RabbitMQ (management image, single node, quorum queues) | 512 MB | `vm_memory_high_watermark.absolute` 320 MiB; `raft.wal_max_size_bytes` 32 MB (§7.5). Configured bound only: actual memory use is **unverified** until gate G7 (ADR-0003) is measured; if it does not fit, the budget is revised, not assumed |
+| Valkey (Redis protocol, ADR-0001) | 64 MB | `maxmemory` 40 MB + `allkeys-lru`, no persistence |
 | Each Spring service (×7) | 300–384 MB container | `-XX:MaxRAMPercentage=70`, `-Xss512k`, SerialGC or small-heap G1, `-XX:TieredStopAtLevel=1` for dev |
 | OTel Collector | 64–128 MB | observability profile only |
 | Prometheus | 192 MB | short retention (e.g., 2 days) |
 | Grafana | 128 MB | |
 | Jaeger all-in-one (in-memory) | 128–256 MB | bounded trace count |
 
-- **Core + services ≈ 3–3.5 GB; with observability ≈ 4–4.5 GB.** Docker Desktop/WSL2 should be capped (e.g., `.wslconfig` `memory=5GB`) — documented in README.
+- **Governing limit: the Docker Desktop/WSL2 VM is capped at 4 GB** (`.wslconfig` `memory=4GB`, `swap=2GB`) on the 8 GB host, leaving ~4 GB for Windows, the IDE and the browser. Every budget below is a sum of container memory **limits** (worst case, not typical use) and must fit inside 4 GB including a fixed reserve for the VM kernel, Docker daemon and page cache. Documented in README.
+
+| Running set (containers) | Infra | Services | Observability | VM/daemon reserve | Total | Fits 4 GB? |
+|---|---|---|---|---|---|---|
+| Core infra only | 960 MiB | — | — | 512 MiB | 1 472 MiB | Yes |
+| Core + all 7 services at 320 MB | 960 MiB | 2 240 MiB | — | 512 MiB | 3 712 MiB | Yes (≈ 380 MiB spare) |
+| Core + observability + up to 5 services at 320 MB | 960 MiB | 1 600 MiB | 704 MiB | 512 MiB | 3 776 MiB | Yes |
+| Core + observability + all 7 services | 960 MiB | 2 240 MiB | 704 MiB | 512 MiB | 4 416 MiB | **No** — not a supported local configuration |
+
+- Containerised Spring services use a **320 MB** limit locally when all seven run together (the 384 MB upper bound only when fewer run). With the observability profile, at most five services run in containers; the others run from the IDE on the host or not at all. Observability limits sum to 704 MiB (OTel 128 + Prometheus 192 + Grafana 128 + Jaeger 256).
+- Swap is a spike buffer, not budget: a configuration that only fits by swapping is not supported.
 - Local quorum queues run on a single node (no replication, §7.5); a 3-node RabbitMQ cluster is **not** part of the local budget.
 - Developers may run only the services relevant to their task and run others from the IDE.
 - Hikari pools sized small (max 5 per service locally). Spring Boot lazy initialization allowed in `dev` profile only.

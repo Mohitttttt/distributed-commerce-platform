@@ -105,6 +105,10 @@ final class MessagingContract {
     static final int DELAYED_RETRY_MAX_MILLIS = 8_000;
     static final int MAIN_QUEUE_MAX_LENGTH = 20_000;
     static final int DEAD_LETTER_QUEUE_MAX_LENGTH = 10_000;
+    // int, not long: JSON numbers in the definitions and the management API deserialize as Integer.
+    static final int MAIN_QUEUE_MAX_LENGTH_BYTES = 32 * 1024 * 1024;
+    static final int DEAD_LETTER_QUEUE_MAX_LENGTH_BYTES = 16 * 1024 * 1024;
+    static final int MAX_MESSAGE_SIZE_BYTES = 128 * 1024;
 
     /** The complete effective policy each main queue must have. */
     static Map<String, Object> mainQueuePolicy(String queue) {
@@ -114,6 +118,7 @@ final class MessagingContract {
                 "dead-letter-strategy", "at-least-once",
                 "overflow", "reject-publish",
                 "max-length", MAIN_QUEUE_MAX_LENGTH,
+                "max-length-bytes", MAIN_QUEUE_MAX_LENGTH_BYTES,
                 "delivery-limit", DELIVERY_LIMIT,
                 "delayed-retry-type", "all",
                 "delayed-retry-min", DELAYED_RETRY_MIN_MILLIS,
@@ -127,6 +132,7 @@ final class MessagingContract {
     static final Map<String, Object> DEAD_LETTER_QUEUE_POLICY = Map.of(
             "overflow", "reject-publish",
             "max-length", DEAD_LETTER_QUEUE_MAX_LENGTH,
+            "max-length-bytes", DEAD_LETTER_QUEUE_MAX_LENGTH_BYTES,
             "delivery-limit", -1);
 
     /** Broker-side retry delay before redelivery number {@code deliveryCount + 1} (linear, capped). */

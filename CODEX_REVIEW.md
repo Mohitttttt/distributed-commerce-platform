@@ -127,7 +127,7 @@ Only APPROVE and APPROVE WITH COMMENTS permit merging.
 - [ ] Consumers ack only after the local transaction commits.
 - [ ] Transient vs permanent errors classified; bounded retries with backoff; DLQ configured for every queue; participants reply only with definitive outcomes.
 - [ ] Poison messages cannot block a queue.
-- [ ] Queue type comes from `dcp.messaging.queue-type` (classic default; quorum optional for multi-node, §7.5); never hard-coded; queue-type changes use new queue names.
+- [ ] Queues are quorum queues from the central topology; no service declares topology or selects a queue type; failures settled with `basic.reject`; queue-type/name changes use new queues.
 
 ### 4.6 Idempotency
 - [ ] Consumers insert into `processed_message` in the same transaction as the business effect.

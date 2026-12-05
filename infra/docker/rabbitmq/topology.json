@@ -333,6 +333,7 @@
         "dead-letter-strategy": "at-least-once",
         "overflow": "reject-publish",
         "max-length": 20000,
+        "max-length-bytes": 33554432,
         "delivery-limit": 4,
         "delayed-retry-type": "all",
         "delayed-retry-min": 2000,
@@ -351,6 +352,7 @@
         "dead-letter-strategy": "at-least-once",
         "overflow": "reject-publish",
         "max-length": 20000,
+        "max-length-bytes": 33554432,
         "delivery-limit": 4,
         "delayed-retry-type": "all",
         "delayed-retry-min": 2000,
@@ -369,6 +371,7 @@
         "dead-letter-strategy": "at-least-once",
         "overflow": "reject-publish",
         "max-length": 20000,
+        "max-length-bytes": 33554432,
         "delivery-limit": 4,
         "delayed-retry-type": "all",
         "delayed-retry-min": 2000,
@@ -387,6 +390,7 @@
         "dead-letter-strategy": "at-least-once",
         "overflow": "reject-publish",
         "max-length": 20000,
+        "max-length-bytes": 33554432,
         "delivery-limit": 4,
         "delayed-retry-type": "all",
         "delayed-retry-min": 2000,
@@ -405,6 +409,7 @@
         "dead-letter-strategy": "at-least-once",
         "overflow": "reject-publish",
         "max-length": 20000,
+        "max-length-bytes": 33554432,
         "delivery-limit": 4,
         "delayed-retry-type": "all",
         "delayed-retry-min": 2000,
@@ -420,6 +425,7 @@
       "definition": {
         "overflow": "reject-publish",
         "max-length": 10000,
+        "max-length-bytes": 16777216,
         "delivery-limit": -1
       }
     }

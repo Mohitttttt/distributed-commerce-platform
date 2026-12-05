@@ -2,11 +2,13 @@ package com.dcp.messaging.broker;
 
 import static com.dcp.messaging.broker.MessagingContract.*;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.assertj.core.api.Assertions.fail;
 import static org.awaitility.Awaitility.await;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.rabbitmq.client.AMQP;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.GetResponse;
@@ -17,6 +19,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterAll;
@@ -32,9 +35,9 @@ import tools.jackson.core.type.TypeReference;
  * Broker-managed retry and dead-lettering on the single-node quorum-queue topology
  * (PROJECT_SPEC.md §7.4, §7.5, ADR-0003), using the committed configuration and policies.
  *
- * <p>Several tests also verify broker behaviour that the RabbitMQ documentation leaves open:
- * the exact delivery-limit boundary, publisher nacks on {@code reject-publish} overflow, and
- * retention of dead-lettered messages while the DLQ is full.
+ * <p>Tests marked "Gate Gn" assert behaviour the RabbitMQ documentation does not fully pin down.
+ * They are the pending verification gates of ADR-0003. If one fails, never loosen the assertion:
+ * record the observed behaviour and return the decision to the architect.
  */
 class RabbitMqRetryIT {
 
@@ -81,6 +84,7 @@ class RabbitMqRetryIT {
 
     // =====================================================================  broker configuration
 
+    /** Gate G4 (ADR-0003). */
     @Test
     void brokerProvidesTheRequiredVersionAndFeatureFlags() throws Exception {
         Map<String, Object> overview = broker.managementJson("/api/overview", new TypeReference<>() { });
@@ -98,6 +102,7 @@ class RabbitMqRetryIT {
         return allQueues();
     }
 
+    /** Gate G5 (ADR-0003). */
     @ParameterizedTest(name = "{0} is a single-member quorum queue with its committed policy")
     @MethodSource("everyQueue")
     void queuesAreQuorumQueuesGovernedByTheirCommittedPolicy(String queue) throws Exception {
@@ -114,6 +119,7 @@ class RabbitMqRetryIT {
 
     // =====================================================================  transient failures
 
+    /** Gate G1 (ADR-0003): the exact delivery-limit boundary. */
     @Test
     void transientFailuresAreRetriedWithLinearDelaysThenDeadLetteredAtTheDeliveryLimit() throws Exception {
         publish(ORDER, COMMANDS, RETRIED_KEY);
@@ -195,29 +201,49 @@ class RabbitMqRetryIT {
 
     // =====================================================================  at-least-once and back-pressure
 
+    /** Gate G3 (ADR-0003), full DLQ. */
     @Test
     void deadLetteringIsRetainedNotLostWhileTheDlqIsFull() throws Exception {
         String dlq = deadLetterQueue(RETRIED_QUEUE);
         fillWithAdministrator(dlq, DEAD_LETTER_QUEUE_MAX_LENGTH);
-        publish(ORDER, COMMANDS, RETRIED_KEY);
-        try (Channel channel = CONNECTIONS.get(INVENTORY).createChannel()) {
-            GetResponse delivery = awaitDelivery(channel, Duration.ofSeconds(10));
-            channel.basicReject(delivery.getEnvelope().getDeliveryTag(), false);
-        }
+        String messageId = publish(ORDER, COMMANDS, RETRIED_KEY);
+        rejectWithoutRequeue(messageId);
 
         // The full DLQ refuses the dead letter; at-most-once dead-lettering would drop it here.
-        await().during(Duration.ofSeconds(5)).atMost(Duration.ofSeconds(10))
-                .until(() -> messageCount(dlq) == DEAD_LETTER_QUEUE_MAX_LENGTH);
+        assertNotRedeliveredAndNotDeadLetteredFor(Duration.ofSeconds(5), dlq, DEAD_LETTER_QUEUE_MAX_LENGTH);
 
         try (Channel channel = admin.createChannel()) {
             channel.queuePurge(dlq);
         }
-        // Once there is room again, the source queue's retained copy is dead-lettered.
-        assertDeadLettered(RETRIED_QUEUE, "rejected", Duration.ofSeconds(90));
+        // Once there is room again, the broker's retained copy of that same message is dead-lettered.
+        assertThat(assertDeadLettered(RETRIED_QUEUE, "rejected", Duration.ofSeconds(90))).isEqualTo(messageId);
     }
 
+    /** Gate G3 (ADR-0003), unroutable DLQ: the broker must keep retrying, not drop the dead letter. */
     @Test
-    void aFullMainQueueRejectsFurtherPublishesBackToThePublisher() throws Exception {
+    void deadLetteringIsRetainedNotLostWhileTheDlqIsUnroutable() throws Exception {
+        String dlq = deadLetterQueue(RETRIED_QUEUE);
+        try (Channel channel = admin.createChannel()) {
+            channel.queueUnbind(dlq, DLX, dlq);
+        }
+        String messageId;
+        try {
+            messageId = publish(ORDER, COMMANDS, RETRIED_KEY);
+            rejectWithoutRequeue(messageId);
+            // Unroutable: at-most-once dead-lettering would drop the message silently here.
+            assertNotRedeliveredAndNotDeadLetteredFor(Duration.ofSeconds(5), dlq, 0);
+        } finally {
+            try (Channel channel = admin.createChannel()) {
+                channel.queueBind(dlq, DLX, dlq);
+            }
+        }
+        // Once the route exists again, the broker's retained copy of that same message is dead-lettered.
+        assertThat(assertDeadLettered(RETRIED_QUEUE, "rejected", Duration.ofSeconds(90))).isEqualTo(messageId);
+    }
+
+    /** Gate G2 (ADR-0003), count limit: negative publisher confirm on reject-publish overflow. */
+    @Test
+    void aMainQueueAtItsMessageCountLimitRejectsFurtherPublishesBackToThePublisher() throws Exception {
         try (Channel channel = CONNECTIONS.get(ORDER).createChannel()) {
             channel.confirmSelect();
             byte[] body = body(RETRIED_KEY);
@@ -233,13 +259,96 @@ class RabbitMqRetryIT {
         assertThat(messageCount(RETRIED_QUEUE)).isEqualTo(MAIN_QUEUE_MAX_LENGTH);
     }
 
+    /**
+     * Gate G2 (ADR-0003), byte limit: 100 KiB messages reach {@code max-length-bytes} (32 MiB) after
+     * ~328 messages, long before the 20 000-message count limit, so only the byte limit can reject.
+     */
+    @Test
+    void aMainQueueAtItsByteLimitRejectsFurtherPublishesBackToThePublisher() throws Exception {
+        int messageSize = 100 * 1024;
+        int fitsWithinLimit = MAIN_QUEUE_MAX_LENGTH_BYTES / messageSize; // 327
+        int attempts = fitsWithinLimit + 50;                               // ~5 MiB beyond the limit
+        byte[] body = new byte[messageSize];
+        int accepted = 0;
+        boolean rejected = false;
+        try (Channel channel = CONNECTIONS.get(ORDER).createChannel()) {
+            channel.confirmSelect();
+            for (int i = 0; i < attempts && !rejected; i++) {
+                channel.basicPublish(COMMANDS, RETRIED_KEY, true, MessageProperties.PERSISTENT_BASIC, body);
+                if (channel.waitForConfirms(CONFIRM_TIMEOUT_MILLIS)) {
+                    accepted++;
+                } else {
+                    rejected = true;
+                }
+            }
+        }
+
+        assertThat(rejected).as("a publish beyond max-length-bytes must be nacked").isTrue();
+        assertThat(accepted).as("must not reject before the byte limit is reached")
+                .isGreaterThanOrEqualTo(fitsWithinLimit)
+                .isLessThan(MAIN_QUEUE_MAX_LENGTH);
+        assertThat(messageCount(RETRIED_QUEUE)).isEqualTo(accepted);
+    }
+
+    /** Gate G6 (ADR-0003): max_message_size is enforced; an oversize publish is refused, not queued. */
+    @Test
+    void messagesAboveTheMaximumSizeAreRefusedAndNeverQueued() throws Exception {
+        Channel channel = CONNECTIONS.get(ORDER).createChannel();
+        channel.confirmSelect();
+        byte[] oversize = new byte[MAX_MESSAGE_SIZE_BYTES + 1];
+
+        Throwable thrown = catchThrowable(() -> {
+            channel.basicPublish(COMMANDS, RETRIED_KEY, true, MessageProperties.PERSISTENT_BASIC, oversize);
+            channel.waitForConfirmsOrDie(CONFIRM_TIMEOUT_MILLIS);
+        });
+
+        assertThat(thrown).as("oversize publish must fail").isNotNull();
+        assertThat(channel.getCloseReason()).isNotNull();
+        assertThat(channel.getCloseReason().getReason()).isInstanceOfSatisfying(AMQP.Channel.Close.class,
+                close -> assertThat(close.getReplyCode()).isEqualTo(AMQP.PRECONDITION_FAILED));
+        assertThat(messageCount(RETRIED_QUEUE)).isZero();
+    }
+
     // =====================================================================  helpers
 
-    private static void publish(String user, String exchange, String routingKey) throws Exception {
+    /** Publishes one message with a unique message id and returns that id. */
+    private static String publish(String user, String exchange, String routingKey) throws Exception {
+        String messageId = UUID.randomUUID().toString();
+        AMQP.BasicProperties properties = MessageProperties.PERSISTENT_TEXT_PLAIN.builder().messageId(messageId).build();
         try (Channel channel = CONNECTIONS.get(user).createChannel()) {
             channel.confirmSelect();
-            channel.basicPublish(exchange, routingKey, true, MessageProperties.PERSISTENT_TEXT_PLAIN, body(routingKey));
+            channel.basicPublish(exchange, routingKey, true, properties, body(routingKey));
             channel.waitForConfirmsOrDie(CONFIRM_TIMEOUT_MILLIS);
+        }
+        return messageId;
+    }
+
+    /** Consumes the message with {@code messageId} and settles it as a permanent failure. */
+    private static void rejectWithoutRequeue(String messageId) throws Exception {
+        try (Channel channel = CONNECTIONS.get(INVENTORY).createChannel()) {
+            GetResponse delivery = awaitDelivery(channel, Duration.ofSeconds(10));
+            assertThat(delivery.getProps().getMessageId()).isEqualTo(messageId);
+            channel.basicReject(delivery.getEnvelope().getDeliveryTag(), false);
+        }
+    }
+
+    /**
+     * While the dead letter cannot be delivered, the rejected message must neither be redelivered to
+     * consumers nor reach the DLQ. RabbitMQ documents no metric for dead letters pending in the source
+     * queue, so retention is proven by identity: the same message id, rejected once and never
+     * redelivered, must later arrive in the DLQ with a single x-death entry.
+     */
+    private static void assertNotRedeliveredAndNotDeadLetteredFor(Duration interval, String dlq, long dlqCount)
+            throws Exception {
+        try (Channel channel = CONNECTIONS.get(INVENTORY).createChannel()) {
+            await().during(interval).atMost(interval.plusSeconds(5)).pollInterval(Duration.ofMillis(250))
+                    .until(() -> {
+                        GetResponse redelivered = channel.basicGet(RETRIED_QUEUE, false);
+                        if (redelivered != null) {
+                            fail("rejected message was redelivered: " + redelivered.getProps().getMessageId());
+                        }
+                        return messageCount(dlq) == dlqCount;
+                    });
         }
     }
 
@@ -282,25 +391,39 @@ class RabbitMqRetryIT {
         return count == null ? 0 : ((Number) count).intValue();
     }
 
-    private static void assertDeadLettered(String sourceQueue, String reason) throws Exception {
-        assertDeadLettered(sourceQueue, reason, Duration.ofSeconds(15));
+    private static String assertDeadLettered(String sourceQueue, String reason) throws Exception {
+        return assertDeadLettered(sourceQueue, reason, Duration.ofSeconds(15));
     }
 
-    private static void assertDeadLettered(String sourceQueue, String reason, Duration timeout) throws Exception {
+    /**
+     * Asserts that the message from {@code sourceQueue} reached its DLQ with {@code reason} and that
+     * the source queue drained; returns its message id. At-least-once dead-lettering may deliver
+     * duplicate copies (PROJECT_SPEC.md §7.4), so every copy present is accepted as long as all of them
+     * are the same message with the expected death record.
+     */
+    private static String assertDeadLettered(String sourceQueue, String reason, Duration timeout) throws Exception {
         String dlq = deadLetterQueue(sourceQueue);
-        await().atMost(timeout).pollInterval(Duration.ofMillis(200)).until(() -> messageCount(dlq) == 1);
-        try (Channel channel = admin.createChannel()) {
-            GetResponse deadLetter = channel.basicGet(dlq, true);
-            assertThat(deadLetter.getEnvelope().getRoutingKey()).isEqualTo(dlq);
-            List<?> xDeath = (List<?>) deadLetter.getProps().getHeaders().get("x-death");
-            assertThat(xDeath).hasSize(1);
-            Map<?, ?> death = (Map<?, ?>) xDeath.get(0);
-            assertThat(String.valueOf(death.get("queue"))).isEqualTo(sourceQueue);
-            assertThat(String.valueOf(death.get("reason"))).isEqualTo(reason);
-        }
-        // The source copy is settled only after the DLQ confirmed it (at-least-once).
+        await().atMost(timeout).pollInterval(Duration.ofMillis(200)).until(() -> messageCount(dlq) >= 1);
         await().atMost(Duration.ofSeconds(10)).until(() -> messageCount(sourceQueue) == 0);
-        assertThat(messageCount(dlq)).isZero();
+
+        List<String> messageIds = new ArrayList<>();
+        try (Channel channel = admin.createChannel()) {
+            GetResponse deadLetter;
+            while ((deadLetter = channel.basicGet(dlq, true)) != null) {
+                assertThat(deadLetter.getEnvelope().getRoutingKey()).isEqualTo(dlq);
+                List<?> xDeath = (List<?>) deadLetter.getProps().getHeaders().get("x-death");
+                assertThat(xDeath).as("death record of this copy").hasSize(1);
+                Map<?, ?> death = (Map<?, ?>) xDeath.get(0);
+                assertThat(String.valueOf(death.get("queue"))).isEqualTo(sourceQueue);
+                assertThat(String.valueOf(death.get("reason"))).isEqualTo(reason);
+                // A property of this copy (one death in its history), not proof of a single delivery.
+                assertThat(((Number) death.get("count")).longValue()).isEqualTo(1L);
+                messageIds.add(deadLetter.getProps().getMessageId());
+            }
+        }
+        assertThat(messageIds).as("dead-letter copies (duplicates allowed)").isNotEmpty();
+        assertThat(messageIds).as("all copies must be the same message").containsOnly(messageIds.get(0));
+        return messageIds.get(0);
     }
 
     private static long messageCount(String queue) throws Exception {

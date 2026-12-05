@@ -326,20 +326,28 @@ class RabbitMqAuthorizationIT {
         }
 
         String deadLetterQueue = deadLetterQueue(queue);
-        await().atMost(Duration.ofSeconds(10)).until(() -> messageCount(deadLetterQueue) == 1);
+        await().atMost(Duration.ofSeconds(10)).until(() -> messageCount(deadLetterQueue) >= 1);
+        // At-least-once dead-lettering settles the source copy only after the DLQ confirmed it; once the
+        // source has drained, no further copies can be produced.
+        await().atMost(Duration.ofSeconds(10)).until(() -> messageCount(queue) == 0);
+        // At-least-once dead-lettering may produce duplicate copies (PROJECT_SPEC.md §7.4): accept all, check each.
+        int copies = 0;
         try (Channel channel = admin.createChannel()) {
-            GetResponse deadLetter = channel.basicGet(deadLetterQueue, true);
-            assertThat(deadLetter.getEnvelope().getRoutingKey()).isEqualTo(deadLetterQueue);
-            List<?> xDeath = (List<?>) deadLetter.getProps().getHeaders().get("x-death");
-            assertThat(xDeath).hasSize(1);
-            Map<?, ?> death = (Map<?, ?>) xDeath.get(0);
-            assertThat(String.valueOf(death.get("queue"))).isEqualTo(queue);
-            assertThat(String.valueOf(death.get("reason"))).isEqualTo("rejected");
-            assertThat(String.valueOf(death.get("exchange"))).isEqualTo(exchange);
-            assertThat(((Number) death.get("count")).longValue()).isEqualTo(1L);
+            GetResponse deadLetter;
+            while ((deadLetter = channel.basicGet(deadLetterQueue, true)) != null) {
+                copies++;
+                assertThat(deadLetter.getEnvelope().getRoutingKey()).isEqualTo(deadLetterQueue);
+                List<?> xDeath = (List<?>) deadLetter.getProps().getHeaders().get("x-death");
+                assertThat(xDeath).hasSize(1);
+                Map<?, ?> death = (Map<?, ?>) xDeath.get(0);
+                assertThat(String.valueOf(death.get("queue"))).isEqualTo(queue);
+                assertThat(String.valueOf(death.get("reason"))).isEqualTo("rejected");
+                assertThat(String.valueOf(death.get("exchange"))).isEqualTo(exchange);
+                assertThat(((Number) death.get("count")).longValue()).isEqualTo(1L);
+            }
         }
-        // At-least-once dead-lettering settles the source copy only after the DLQ confirmed it.
-        await().atMost(Duration.ofSeconds(10)).untilAsserted(RabbitMqAuthorizationIT::assertAllQueuesEmpty);
+        assertThat(copies).as("dead-letter copies").isPositive();
+        assertAllQueuesEmpty();
     }
 
     // =====================================================================  helpers
