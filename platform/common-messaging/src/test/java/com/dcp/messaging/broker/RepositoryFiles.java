@@ -36,6 +36,10 @@ final class RepositoryFiles {
         return rabbitMqDirectory().resolve("access-control.json");
     }
 
+    static Path provisioningScript() {
+        return rabbitMqDirectory().resolve("provision.sh");
+    }
+
     static Path brokerConfigFile() {
         return rabbitMqDirectory().resolve("rabbitmq.conf");
     }
