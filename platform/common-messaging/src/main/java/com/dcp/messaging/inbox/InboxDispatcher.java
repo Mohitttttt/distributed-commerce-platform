@@ -26,7 +26,9 @@ import tools.jackson.databind.json.JsonMapper;
  *       match the type's contract, and malformed bodies are permanent failures;</li>
  *   <li>in one transaction, insert {@code (consumer, messageId)} into {@code processed_message} and
  *       run the handler; a duplicate insert means the message was processed before, so it is
- *       acknowledged and skipped;</li>
+ *       acknowledged and skipped. A self-transacted handler ({@link InboxHandlers#onSelfTransacted})
+ *       instead runs with no transaction open after a check that the message is not yet processed,
+ *       and the {@code processed_message} row is inserted once it returns;</li>
  *   <li>settle only after the transaction outcome is known: ack on commit,
  *       {@code basic.reject(requeue=true)} on a transient failure, {@code basic.reject(requeue=false)}
  *       on a permanent one. {@code basic.nack} is never used.</li>
@@ -42,6 +44,9 @@ public class InboxDispatcher implements ChannelAwareMessageListener {
             INSERT INTO processed_message (consumer, message_id, message_type) VALUES (?, ?, ?)
             ON CONFLICT DO NOTHING
             """;
+
+    private static final String PROCESSED =
+            "SELECT EXISTS (SELECT 1 FROM processed_message WHERE consumer = ? AND message_id = ?)";
 
     private final InboxHandlers handlers;
     private final JdbcTemplate jdbc;
@@ -107,6 +112,9 @@ public class InboxDispatcher implements ChannelAwareMessageListener {
         JavaType envelopeType = json.getTypeFactory().constructParametricType(MessageEnvelope.class,
                 registration.contract().payloadType());
         MessageEnvelope<T> envelope = json.readValue(json.writeValueAsBytes(root), envelopeType);
+        if (registration.selfTransacted()) {
+            return dispatchSelfTransacted(registration, envelope, type);
+        }
         Boolean processed = transactions.execute(status -> {
             if (jdbc.update(DEDUP, consumer, envelope.messageId(), type) == 0) {
                 return false;
@@ -115,6 +123,24 @@ public class InboxDispatcher implements ChannelAwareMessageListener {
             return true;
         });
         count(type, Boolean.TRUE.equals(processed) ? "processed" : "duplicate");
+        return Settlement.ACK;
+    }
+
+    /**
+     * No transaction is open while the handler runs, so it holds no inbox row lock and no connection
+     * across its remote calls. Two concurrent deliveries of one message may both reach the handler;
+     * its own idempotency decides which one has the effect. Any exception settles as usual and leaves
+     * no inbox row, so the broker's redelivery reaches the handler again.
+     */
+    private <T> Settlement dispatchSelfTransacted(Registration<T> registration, MessageEnvelope<T> envelope,
+                                                  String type) {
+        if (Boolean.TRUE.equals(jdbc.queryForObject(PROCESSED, Boolean.class, consumer, envelope.messageId()))) {
+            count(type, "duplicate");
+            return Settlement.ACK;
+        }
+        registration.handler().handle(envelope);
+        // A concurrent delivery of the same message may have recorded it first; this one was then a duplicate.
+        count(type, jdbc.update(DEDUP, consumer, envelope.messageId(), type) == 1 ? "processed" : "duplicate");
         return Settlement.ACK;
     }
 

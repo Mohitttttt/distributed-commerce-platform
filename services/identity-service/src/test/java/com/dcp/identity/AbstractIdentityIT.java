@@ -1,5 +1,6 @@
 package com.dcp.identity;
 
+import com.dcp.messaging.broker.RabbitMqBroker;
 import com.dcp.test.SharedContainers;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -48,7 +49,7 @@ public abstract class AbstractIdentityIT {
     protected Http http;
 
     @DynamicPropertySource
-    static void infrastructure(DynamicPropertyRegistry registry) {
+    static void infrastructure(DynamicPropertyRegistry registry) throws Exception {
         PostgreSQLContainer postgres = SharedContainers.postgres();
         registry.add("spring.datasource.url", postgres::getJdbcUrl);
         registry.add("spring.datasource.username", postgres::getUsername);
@@ -61,6 +62,13 @@ public abstract class AbstractIdentityIT {
         registry.add("dcp.identity.bootstrap-admin.email", () -> ADMIN_EMAIL);
         registry.add("dcp.identity.bootstrap-admin.password", () -> ADMIN_PASSWORD);
         registry.add("ORDER_SERVICE_CLIENT_SECRET", () -> ORDER_CLIENT_SECRET);
+        // The provisioned broker: UserRegistered is relayed under identity-service's own identity.
+        RabbitMqBroker broker = RabbitMqBroker.shared();
+        registry.add("spring.rabbitmq.host", broker::host);
+        registry.add("spring.rabbitmq.port", broker::amqpPort);
+        registry.add("spring.rabbitmq.username", () -> "identity-service");
+        registry.add("spring.rabbitmq.password", () -> broker.passwordOf("identity-service"));
+        registry.add("dcp.outbox.poll-interval", () -> "100ms");
     }
 
     @BeforeEach

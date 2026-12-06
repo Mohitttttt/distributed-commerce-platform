@@ -1,5 +1,7 @@
 package com.dcp.identity.user.application;
 
+import com.dcp.events.identity.IdentityEvents;
+import com.dcp.events.identity.IdentityEvents.UserRegistered;
 import com.dcp.identity.config.IdentityProperties;
 import com.dcp.identity.user.domain.EmailAddress;
 import com.dcp.identity.user.domain.PasswordPolicy;
@@ -7,6 +9,7 @@ import com.dcp.identity.user.domain.Role;
 import com.dcp.identity.user.domain.User;
 import com.dcp.identity.user.persistence.UserRepository;
 import com.dcp.web.error.ApiException;
+import com.dcp.messaging.outbox.OutboxWriter;
 import com.dcp.web.id.UuidV7;
 import java.time.Clock;
 import java.util.EnumSet;
@@ -36,9 +39,12 @@ public class UserService {
     private final IdentityProperties properties;
     private final TransactionTemplate transactions;
     private final Clock clock;
+    private final OutboxWriter outbox;
 
     public UserService(UserRepository users, PasswordEncoder passwordEncoder, PasswordPolicy passwordPolicy,
-                       IdentityProperties properties, TransactionTemplate transactions, Clock clock) {
+                       IdentityProperties properties, TransactionTemplate transactions, Clock clock,
+                       OutboxWriter outbox) {
+        this.outbox = outbox;
         this.users = users;
         this.passwordEncoder = passwordEncoder;
         this.passwordPolicy = passwordPolicy;
@@ -62,7 +68,11 @@ public class UserService {
         try {
             transactions.executeWithoutResult(status -> {
                 if (!users.existsByEmail(normalised)) {
-                    users.save(new User(UuidV7.generate(clock), normalised, hash, EnumSet.of(Role.CUSTOMER)));
+                    UUID id = UuidV7.generate(clock);
+                    users.saveAndFlush(new User(id, normalised, hash, EnumSet.of(Role.CUSTOMER)));
+                    // Same transaction as the account: the event exists if and only if the user does.
+                    outbox.append(IdentityEvents.USER_REGISTERED, IdentityEvents.AGGREGATE_TYPE, id.toString(),
+                            new UserRegistered(id, normalised, clock.instant()), id, null);
                 }
             });
         } catch (DataIntegrityViolationException concurrentDuplicate) {

@@ -115,6 +115,17 @@ class GatewayIT extends AbstractGatewayIT {
     }
 
     @Test
+    void notificationAndOrderAdminRoutesReachTheirServices() {
+        String admin = TOKENS.admin("admin-1");
+        assertThat(get("/api/v1/notifications", TOKENS.customer("user-1")).status()).isEqualTo(200);
+        assertThat(get("/api/v1/admin/reconciliation-cases?requiresOperator=true", admin).status()).isEqualTo(200);
+        assertThat(post("/api/v1/admin/orders/o-1/refund", admin, "{}").status()).isEqualTo(200);
+        assertThat(STUB.received()).extracting(DownstreamStub.Received::path).containsExactly("/api/v1/notifications",
+                "/api/v1/admin/reconciliation-cases", "/api/v1/admin/orders/o-1/refund");
+        assertThat(get("/api/v1/notifications", null).status()).as("no token, no routing").isEqualTo(401);
+    }
+
+    @Test
     void internalAndTokenEndpointsAreNeverRouted() {
         String token = TOKENS.admin("admin-1");
         assertThat(get("/internal/v1/products:batch?ids=1", token).status()).isEqualTo(403);

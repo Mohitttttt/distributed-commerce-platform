@@ -50,11 +50,16 @@ spring:
             - id: order
               uri: ${ORDER_SERVICE_URL:http://order-service:8084}
               predicates:
-                - Path=/api/v1/orders,/api/v1/orders/**
+                # Admin refund and reconciliation-case endpoints live in order-service (Phase 5).
+                - Path=/api/v1/orders,/api/v1/orders/**,/api/v1/admin/orders/**,/api/v1/admin/reconciliation-cases,/api/v1/admin/reconciliation-cases/**
             - id: payment
               uri: ${PAYMENT_SERVICE_URL:http://payment-service:8085}
               predicates:
                 - Path=/api/v1/payments/**
+            - id: notification
+              uri: ${NOTIFICATION_SERVICE_URL:http://notification-service:8086}
+              predicates:
+                - Path=/api/v1/notifications,/api/v1/notifications/**
 
 dcp:
   gateway:

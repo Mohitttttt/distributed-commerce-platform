@@ -16,7 +16,8 @@
 # on 2026-12-05). Upgrade both together and record the change in ADR-0001.
 #
 # Memory budget (limits, PROJECT_SPEC.md §13): postgres 384M + rabbitmq 512M + valkey 64M = 960M,
-# inside the governing 4 GB WSL VM cap (.wslconfig memory=4GB).
+# inside the governing 4 GB WSL VM cap (.wslconfig memory=4GB). Profile mail adds mailpit 64M
+# (image pinned and digest verified against the registry on 2026-12-06).
 # Ports are published on 127.0.0.1 only: reachable from this machine, never from the LAN.
 # restart: "no" keeps the stack from silently consuming RAM whenever Docker Desktop starts.
 # =============================================================================
@@ -162,6 +163,36 @@ services:
         limits:
           memory: 64M
           cpus: "0.5"
+
+  # SMTP catcher for notification-service's `mail` profile (PROJECT_SPEC.md §4.7, ADR-0009). Not
+  # started by default: `docker compose --profile mail up -d mailpit`. Messages are kept in memory
+  # only; the web UI is on http://127.0.0.1:8025.
+  mailpit:
+    image: axllent/mailpit:v1.34.1@sha256:1c0beb8db617aa61841cfcbb166529a6c246f606059038e3b0bf08d609fbfb3d
+    profiles: ["mail"]
+    hostname: mailpit
+    restart: "no"
+    environment:
+      MP_MAX_MESSAGES: "500"
+    ports:
+      - "127.0.0.1:1025:1025"
+      - "127.0.0.1:8025:8025"
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+      start_interval: 2s
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+          cpus: "0.25"
 
 networks:
   backend:

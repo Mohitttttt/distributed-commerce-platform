@@ -1,0 +1,102 @@
+# Notification service (PROJECT_SPEC.md §4.7, ADR-0009). Secrets have no defaults: startup fails if they are
+# missing. Values come from infra/docker/.env (see .env.example).
+server:
+  port: 8086
+  shutdown: graceful
+  max-http-request-header-size: 16KB
+  tomcat:
+    max-swallow-size: 1MB
+
+spring:
+  application:
+    name: notification-service
+  threads:
+    virtual:
+      enabled: false
+  datasource:
+    url: ${NOTIFICATION_DB_URL:jdbc:postgresql://localhost:5432/notification_db}
+    username: ${NOTIFICATION_DB_USER}
+    password: ${NOTIFICATION_DB_PASSWORD}
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+  flyway:
+    enabled: true
+  rabbitmq:
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    virtual-host: dcp
+    # The service's own broker identity: reads notification.events.q and may publish nothing
+    # (§7.1, §9.2).
+    username: ${NOTIFICATION_RABBITMQ_USER:notification-service}
+    password: ${NOTIFICATION_RABBITMQ_PASSWORD}
+    # Topology is declared centrally by the administrator (§7.5); never declare anything.
+    dynamic: false
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
+
+dcp:
+  security:
+    issuer: ${IDENTITY_ISSUER:http://identity-service:8081}
+    jwk-set-uri: ${IDENTITY_JWKS_URI:http://identity-service:8081/.well-known/jwks.json}
+    service-name: notification-service
+    user-audience: dcp-api
+  inbox:
+    consumer: notification-service
+    queues:
+      - notification.events.q
+    concurrency: 2
+    prefetch: 10
+  notification:
+    # log: simulated delivery (one structured log line); smtp: a local SMTP catcher (profile mail).
+    delivery: log
+    operator-address: ${NOTIFICATION_OPERATOR_ADDRESS:ops@dcp.local}
+    # The queue policy's delivery-limit (4) + 1: the last delivery before the DLQ (ADR-0003 G1).
+    max-attempts: 5
+    # One consumer owns a notification this long while sending it (no transaction open).
+    claim-lease: 2m
+    smtp:
+      host: ${SMTP_HOST:localhost}
+      port: ${SMTP_PORT:1025}
+      from: ${NOTIFICATION_FROM_ADDRESS:no-reply@dcp.local}
+      timeout: 5s
+
+management:
+  endpoints:
+    access:
+      default: none
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      access: read-only
+      probes:
+        enabled: true
+    info:
+      access: read-only
+    prometheus:
+      access: read-only
+  metrics:
+    tags:
+      service: notification-service
+
+springdoc:
+  paths-to-match: /api/**
+  api-docs:
+    path: /v3/api-docs
+
+logging:
+  level:
+    root: INFO
+
+---
+# Mailpit delivery (docker compose --profile mail): SPRING_PROFILES_ACTIVE=mail
+spring:
+  config:
+    activate:
+      on-profile: mail
+dcp:
+  notification:
+    delivery: smtp

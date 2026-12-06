@@ -16,12 +16,28 @@ import java.util.Optional;
  * <p>Several contracts may share a message type when different publishers send it (Inventory's and
  * Payment's {@code OrderFenced}); they must then differ in exchange or routing key, which selects
  * the contract.
+ *
+ * <p>A handler registered with {@link #on} runs inside the consumer's transaction, together with the
+ * {@code processed_message} insert. A handler that must call a remote system (SMTP, HTTP) is
+ * registered with {@link #onSelfTransacted} instead: no transaction is open while it runs (AGENTS.md:
+ * no remote calls inside a database transaction), so it must be idempotent per {@code messageId} by
+ * itself and commit its own short transactions. The inbox row is written only after it returns, so
+ * a failure still settles as a retry or a rejection, exactly as for an in-transaction handler.
  */
 public final class InboxHandlers {
 
     private final Map<String, List<Registration<?>>> byType = new LinkedHashMap<>();
 
     public <T> InboxHandlers on(MessageContract<T> contract, MessageHandler<T> handler) {
+        return add(contract, handler, false);
+    }
+
+    /** Registers a handler that runs with no transaction open; see the class comment. */
+    public <T> InboxHandlers onSelfTransacted(MessageContract<T> contract, MessageHandler<T> handler) {
+        return add(contract, handler, true);
+    }
+
+    private <T> InboxHandlers add(MessageContract<T> contract, MessageHandler<T> handler, boolean selfTransacted) {
         List<Registration<?>> registrations = byType.computeIfAbsent(contract.messageType(), t -> new ArrayList<>());
         boolean duplicate = registrations.stream().anyMatch(r -> r.contract().exchange().equals(contract.exchange())
                 && r.contract().routingKey().equals(contract.routingKey()));
@@ -29,7 +45,7 @@ public final class InboxHandlers {
             throw new IllegalStateException("Duplicate handler for " + contract.messageType() + " on "
                     + contract.exchange() + "/" + contract.routingKey());
         }
-        registrations.add(new Registration<>(contract, handler));
+        registrations.add(new Registration<>(contract, handler, selfTransacted));
         return this;
     }
 
@@ -52,6 +68,6 @@ public final class InboxHandlers {
                 .reduce((a, b) -> a + ", " + b).orElse("");
     }
 
-    record Registration<T>(MessageContract<T> contract, MessageHandler<T> handler) {
+    record Registration<T>(MessageContract<T> contract, MessageHandler<T> handler, boolean selfTransacted) {
     }
 }

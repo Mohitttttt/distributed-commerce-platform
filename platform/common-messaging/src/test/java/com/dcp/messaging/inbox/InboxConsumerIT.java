@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -34,6 +35,7 @@ import org.springframework.amqp.rabbit.listener.SimpleMessageListenerContainer;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -190,6 +192,58 @@ class InboxConsumerIT {
         } finally {
             missing.stop();
         }
+    }
+
+    @Test
+    void aSelfTransactedHandlerRunsWithNoTransactionAndIsRecordedOnlyAfterItReturns() throws Exception {
+        UUID messageId = UUID.randomUUID();
+        AtomicInteger runs = new AtomicInteger();
+        List<String> observed = new java.util.concurrent.CopyOnWriteArrayList<>();
+        AtomicReference<RuntimeException> failure = new AtomicReference<>();
+        InboxHandlers handlers = new InboxHandlers().onSelfTransacted(InventoryContracts.FENCE_ORDER, envelope -> {
+            runs.incrementAndGet();
+            observed.add("transaction=" + TransactionSynchronizationManager.isActualTransactionActive());
+            observed.add("idleInTransaction=" + jdbc.queryForObject("""
+                    SELECT count(*) FROM pg_stat_activity
+                    WHERE datname = current_database() AND state LIKE 'idle in transaction%'
+                    """, Integer.class));
+            observed.add("recorded=" + jdbc.queryForObject(
+                    "SELECT count(*) FROM processed_message WHERE message_id = ?", Integer.class, messageId));
+            RuntimeException next = failure.getAndSet(null);
+            if (next != null) {
+                throw next;
+            }
+        });
+        InboxDispatcher dispatcher = new InboxDispatcher(handlers, jdbc,
+                new TransactionTemplate(new DataSourceTransactionManager(dataSource)), JSON, "inventory-service",
+                null);
+        org.springframework.amqp.core.Message message = delivered(fenceEnvelope(messageId, UUID.randomUUID(),
+                "FenceOrder", 1));
+
+        failure.set(new IllegalStateException("SMTP briefly unavailable"));
+        assertThat(dispatcher.process(message)).isEqualTo(Settlement.RETRY);
+        failure.set(new PermanentMessageException("undeliverable"));
+        assertThat(dispatcher.process(message)).isEqualTo(Settlement.REJECT);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM processed_message", Integer.class))
+                .as("a failed handler leaves no inbox row, so a redelivery reaches it again").isZero();
+
+        assertThat(dispatcher.process(message)).isEqualTo(Settlement.ACK);
+        assertThat(dispatcher.process(message)).isEqualTo(Settlement.ACK);
+
+        assertThat(runs).as("the duplicate after success is skipped").hasValue(3);
+        assertThat(observed).containsExactly(
+                "transaction=false", "idleInTransaction=0", "recorded=0",
+                "transaction=false", "idleInTransaction=0", "recorded=0",
+                "transaction=false", "idleInTransaction=0", "recorded=0");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM processed_message WHERE message_id = ?", Integer.class,
+                messageId)).isEqualTo(1);
+    }
+
+    private static org.springframework.amqp.core.Message delivered(byte[] body) {
+        org.springframework.amqp.core.MessageProperties properties = new org.springframework.amqp.core.MessageProperties();
+        properties.setReceivedExchange("commerce.commands");
+        properties.setReceivedRoutingKey("inventory.fence");
+        return new org.springframework.amqp.core.Message(body, properties);
     }
 
     private static SimpleMessageListenerContainer container(String queue, InboxDispatcher dispatcher) {

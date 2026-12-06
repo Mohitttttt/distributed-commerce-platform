@@ -34,7 +34,7 @@ abstract class AbstractGatewayIT {
 
     @DynamicPropertySource
     static void routes(DynamicPropertyRegistry registry) {
-        for (String service : new String[] {"IDENTITY", "CATALOG", "INVENTORY", "ORDER"}) {
+        for (String service : new String[] {"IDENTITY", "CATALOG", "INVENTORY", "ORDER", "NOTIFICATION"}) {
             registry.add(service + "_SERVICE_URL", STUB::baseUrl);
         }
         registry.add("PAYMENT_SERVICE_URL", () -> "http://127.0.0.1:" + closedPort());

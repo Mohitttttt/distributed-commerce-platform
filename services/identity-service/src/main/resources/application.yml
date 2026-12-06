@@ -35,6 +35,18 @@ spring:
       password: ${VALKEY_PASSWORD}
       timeout: 500ms
       connect-timeout: 500ms
+  rabbitmq:
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    virtual-host: dcp
+    # The service's own broker identity: may write only identity.user-registered to
+    # commerce.events (§7.1, §9.2).
+    username: ${IDENTITY_RABBITMQ_USER:identity-service}
+    password: ${IDENTITY_RABBITMQ_PASSWORD}
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    # Topology is declared centrally by the administrator (§7.5); never declare anything.
+    dynamic: false
   jackson:
     deserialization:
       fail-on-unknown-properties: true
@@ -44,6 +56,9 @@ dcp:
     issuer: ${IDENTITY_ISSUER:http://identity-service:8081}
     service-name: identity-service
     user-audience: dcp-api
+  outbox:
+    # UserRegistered for Notification's recipient records (Phase 6, ADR-0009).
+    producer: identity-service
   identity:
     issuer: ${IDENTITY_ISSUER:http://identity-service:8081}
     access-token-ttl: 15m

@@ -138,9 +138,28 @@ Defined in `com.dcp.events.order.OrderEvents`, schema version 1, published by or
 | `OrderRefunded` | `order.refunded` | Same (emitted by the refund saga, Phase 5) |
 | `OrderReconciliationRequired` | `order.reconciliation-required` | `orderId, caseId, sagaId, reason, caseStatus, orderStatus` |
 
-## Planned
+## Identity events (Phase 6)
 
-These messages are fixed by the topology in `infra/docker/rabbitmq/topology.json` and by
-`PROJECT_SPEC.md` §6–§7. They are documented here in the phase that implements them:
+Defined in `com.dcp.events.identity.IdentityEvents`, schema version 1, published by
+identity-service through its outbox on `commerce.events` with aggregate `User` / `userId`. The
+event is written in the registration transaction; a repeated registration of an existing email
+emits nothing.
 
-- **Identity events:** `identity.user-registered`.
+| Message | Routing key | Payload |
+|---|---|---|
+| `UserRegistered` | `identity.user-registered` | `userId, email` (normalised), `registeredAt` |
+
+## Notification consumption (Phase 6, ADR-0009)
+
+notification-service consumes `notification.events.q`, which is bound to the five order events
+above and to `identity.user-registered`. Notification publishes nothing; the broker grants it
+no write permission.
+
+- **One notification per event.** A redelivered message is skipped by the inbox, and
+  `source_event_id` (the event's `messageId`) is unique.
+- **Transient delivery failures** (SMTP 4xx, connection errors) are retried by the broker: delays
+  of 2, 4, 6 and 8 s, five deliveries in all. On the fifth failure the notification is marked
+  `FAILED`, and the event is parked in `notification.events.q.dlq`.
+- **Permanent failures** (SMTP 5xx, an undeliverable address) are parked at once.
+- **Addresses.** `UserRegistered` supplies the customer's address.
+  `OrderReconciliationRequired` goes to the operator address.

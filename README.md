@@ -4,7 +4,7 @@ A Java 21 / Spring Boot microservices platform for placing, cancelling and refun
 **orchestrated sagas**, a **transactional outbox**, and **RabbitMQ quorum queues** with
 broker-managed retry, designed to run entirely on one **8 GB laptop** (Docker capped at 4 GB).
 
-> **Status: Phases 0–5 complete.** Phase 0: infrastructure, messaging topology and broker
+> **Status: Phases 0–6 complete.** Phase 0: infrastructure, messaging topology and broker
 > security, verified. Phase 1: the Identity service, the API gateway and service-to-service
 > security. Phase 2: the Catalog service with a Valkey cache and the shared transactional
 > outbox relay, publishing product events to RabbitMQ under its own broker identity. Phase 3: the
@@ -17,9 +17,12 @@ broker-managed retry, designed to run entirely on one **8 GB laptop** (Docker ca
 > Phase 5: the Payment service (simulated authorize, capture, void and asynchronous refunds, all
 > generation-fenced with receipts) and reconciliation. Reconciliation recovers lost replies from
 > exact receipts, applies every cell of the decision matrices, and provides idempotent operator
-> actions, admin refunds, an invariant sweep and a fence-only `CLOSE`. Every phase is tested
-> against real PostgreSQL, Valkey and RabbitMQ. Notification is still a skeleton (Phase 6);
-> [`PROJECT_SPEC.md`](PROJECT_SPEC.md) §16 lists the remaining phases.
+> actions, admin refunds, an invariant sweep and a fence-only `CLOSE`. Phase 6: the Notification
+> service. It turns order outcomes, registrations and reconciliation cases into one notification
+> per event, delivered to a log or to Mailpit, with broker-managed retry and a DLQ. Every phase is
+> tested against real PostgreSQL, Valkey and RabbitMQ.
+> [`PROJECT_SPEC.md`](PROJECT_SPEC.md) §16 lists the remaining phases (observability,
+> resilience, CI/CD, Kubernetes).
 
 ## Architecture
 
@@ -37,7 +40,10 @@ flowchart LR
     INV <-- commands / replies --> MQ
     PAY <-- commands / replies --> MQ
     CAT -- product events --> MQ
+    ID -- UserRegistered --> MQ
+    ORD -- order outcomes --> MQ
     MQ -- domain events --> NOT
+    NOT -. SMTP, profile mail .-> MP[(Mailpit)]
 
     subgraph PG[PostgreSQL: one instance, six databases, one owner role each]
       DBID[(identity_db)]; DBC[(catalog_db)]; DBI[(inventory_db)]
@@ -115,6 +121,10 @@ Phase 5 integration tests peaked at:
   of 384 MiB and RabbitMQ **182 MiB** of 512 MiB;
 - **order-service** (including the 18 reconciliation scenarios): PostgreSQL **74 MiB** and RabbitMQ
   **190 MiB**.
+
+Phase 6 integration tests peaked at PostgreSQL **76 MiB** and RabbitMQ **226 MiB**
+(notification-service, including five broker-delayed redeliveries of one event before it is parked
+in the DLQ). Mailpit (Compose profile `mail`) is limited to 64 MiB.
 
 Since Phase 5, every forked test JVM is limited to `-Xmx640m` (serial GC, capped metaspace) and
 Maven to `-Xmx384m` (ADR-0008 §5). Before that limit, an unbounded fork defaulted to a quarter of
@@ -198,6 +208,16 @@ the deviations).
 | Admin refund (F32, K3) | `POST /api/v1/admin/orders/{id}/refund` starts exactly one `REFUND` saga for a `CONFIRMED` order. It fences both participants, then refunds and restocks to `REFUNDED` | `ReconciliationIT` |
 | Invariant sweep and `CLOSE` (R12, F38, F39) | Final orders are checked against I1–I4. A violating `CANCELLED`/`REFUNDED` order gets a repair saga, and its state never changes. A violating `CONFIRMED`/`REJECTED` order goes to an operator. `CLOSE` fences both participants with the case as control operation, re-issues lost fences, and resolves only after fresh queries prove the invariant | `ReconciliationIT`, `ReconciliationRulesTest` |
 
+## Notification (Phase 6)
+
+| Concern | Implementation | Verified by |
+|---|---|---|
+| One notification per event (exit criterion) | No database transaction is open while mail is sent. A short transaction creates the notification (`source_event_id` is unique), claims it with a lease and counts the attempt. Then the message is sent, and a second short transaction records `SENT` or the failure. The inbox row is written last, so a redelivered message is skipped; a concurrent copy finds the claim and is retried by the broker | `NotificationMessagingIT`: the same event delivered three times (twice at once, once after processing) → one notification, one `processed_message` row, one email |
+| Retry with backoff, then DLQ | Transient failures (SMTP 4xx, connection errors) are rethrown, and the broker redelivers after 2, 4, 6 and 8 s. The fifth failure marks the notification `FAILED`, and the queue parks the event in `notification.events.q.dlq`. Permanent failures (SMTP 5xx, bad address) are parked at once ([ADR-0009](docs/adr/0009-notification-delivery-retry-and-recipients.md)) | `NotificationMessagingIT`: `SENT` after two 451 replies; `FAILED:1` on 550; `FAILED:5` and parked after five deliveries |
+| Recipients | Identity publishes `UserRegistered` through its outbox, in the registration transaction. Notification keeps its own `recipient` table, since order events carry only `customerId`. A customer without a known address is notified in-app. Reconciliation cases go to the operator address | `IdentityMessagingIT` (one event per account, routed to `notification.events.q`); `NotificationMessagingIT` |
+| Delivery | `log` by default (structured, address masked). Profile `mail` uses a small JDK-socket SMTP client to Mailpit; no mail library is added. Addresses outside a strict pattern are refused, and CR/LF are stripped from headers | `SmtpNotifierTest` against an in-process SMTP catcher (dot-stuffing, 4xx/5xx mapping, injection attempts) |
+| API and permissions | `GET /api/v1/notifications` returns the caller's own notifications (user tokens only), routed by the gateway. The broker lets only order-service publish order events and only identity-service publish `identity.user-registered`; notification publishes nothing | `NotificationApiIT`, `GatewayIT`, `NotificationMessagingIT` (every other producer refused) |
+
 ## Quick start (Windows + Docker Desktop/WSL2, Linux, macOS)
 
 Prerequisites: JDK 21, Docker with Compose v2. Git Bash on Windows for the provisioning script.
@@ -220,6 +240,7 @@ infra/docker/rabbitmq/provision.sh  # idempotent: topology, policies, per-servic
 ./mvnw -pl services/inventory-service -am verify                       # Phase 3 (R1, fence and sweeper races)
 ./mvnw -pl services/order-service -am verify                           # Phases 4-5 (saga, handoff races, reconciliation)
 ./mvnw -pl services/payment-service -am verify                         # Phase 5 (payment lifecycle, stale-command properties)
+./mvnw -pl services/notification-service -am verify                    # Phase 6 (duplicate events, retry, DLQ)
 
 # 5. Run Identity and the gateway locally against the Compose infrastructure
 infra/scripts/generate-jwt-keys.sh ../dcp-keys   # prints JWT_SIGNING_KEY_PATH/ID for the .env
