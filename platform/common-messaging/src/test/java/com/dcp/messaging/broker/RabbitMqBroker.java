@@ -35,7 +35,7 @@ import tools.jackson.databind.json.JsonMapper;
  *
  * <p>All credentials are random per run and never logged.
  */
-final class RabbitMqBroker {
+public final class RabbitMqBroker {
 
     static final int AMQP_PORT = 5672;
     static final int MANAGEMENT_PORT = 15672;
@@ -82,7 +82,7 @@ final class RabbitMqBroker {
      * start-up time. Testcontainers' resource reaper removes the container when the JVM exits; test
      * classes must leave every queue empty (they purge before each test).
      */
-    static synchronized RabbitMqBroker shared() throws IOException, InterruptedException {
+    public static synchronized RabbitMqBroker shared() throws IOException, InterruptedException {
         if (shared == null) {
             RabbitMqBroker broker = new RabbitMqBroker();
             broker.container.start();
@@ -140,11 +140,11 @@ final class RabbitMqBroker {
         return result;
     }
 
-    Connection connect(String applicationUser) throws IOException, TimeoutException {
+    public Connection connect(String applicationUser) throws IOException, TimeoutException {
         return connect(VHOST, applicationUser, applicationPasswords.get(applicationUser));
     }
 
-    Connection connectAsAdministrator() throws IOException, TimeoutException {
+    public Connection connectAsAdministrator() throws IOException, TimeoutException {
         return connect(VHOST, adminUser, adminPassword);
     }
 
@@ -161,7 +161,15 @@ final class RabbitMqBroker {
         return factory.newConnection("dcp-authorization-it:" + user);
     }
 
-    String passwordOf(String applicationUser) {
+    public String host() {
+        return container.getHost();
+    }
+
+    public int amqpPort() {
+        return container.getMappedPort(AMQP_PORT);
+    }
+
+    public String passwordOf(String applicationUser) {
         return applicationPasswords.get(applicationUser);
     }
 

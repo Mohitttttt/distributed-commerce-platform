@@ -4,11 +4,13 @@ A Java 21 / Spring Boot microservices platform for placing, cancelling and refun
 **orchestrated sagas**, a **transactional outbox**, and **RabbitMQ quorum queues** with
 broker-managed retry, designed to run entirely on one **8 GB laptop** (Docker capped at 4 GB).
 
-> **Status: Phases 0–1 complete.** Phase 0: infrastructure, messaging topology and broker
+> **Status: Phases 0–2 complete.** Phase 0: infrastructure, messaging topology and broker
 > security, verified. Phase 1: the Identity service, the API gateway and service-to-service
-> security, each with integration tests on real PostgreSQL and Valkey. Catalog, Inventory,
-> Order, Payment and Notification are still skeletons; [`PROJECT_SPEC.md`](PROJECT_SPEC.md) §16
-> lists the remaining phases.
+> security. Phase 2: the Catalog service with a Valkey cache and the shared transactional
+> outbox relay, publishing product events to RabbitMQ under its own broker identity. Every phase
+> is tested against real PostgreSQL, Valkey and RabbitMQ. Inventory, Order, Payment and
+> Notification are still skeletons; [`PROJECT_SPEC.md`](PROJECT_SPEC.md) §16 lists the remaining
+> phases.
 
 ## Architecture
 
@@ -82,6 +84,11 @@ Phase 1 integration tests run under the same limits. Peaks sampled with `docker 
 measured Identity at **325 MiB** working set (`-Xmx256m`) and the gateway at **224 MiB**
 (`-Xmx192m`).
 
+Phase 2 integration tests (gateway and Catalog, with the provisioned broker) peaked at
+PostgreSQL **60 MiB**, Valkey **4 MiB** and RabbitMQ **170 MiB** of 512 MiB. In the Phase 2 smoke
+run (Identity, Catalog and the gateway as packaged jars against Compose), peak working sets were
+Catalog **318 MiB** (`-Xmx256m`), Identity **307 MiB** and the gateway **239 MiB**.
+
 ### Broker behaviour verified on RabbitMQ 4.4.1 (ADR-0003 gates)
 
 | Gate | Verified |
@@ -108,6 +115,18 @@ measured Identity at **325 MiB** working set (`-Xmx256m`) and the gateway at **2
 Design choices (custom token endpoints instead of Spring Authorization Server, a WebFlux gateway,
 hand-written mappers) are recorded in [ADR-0004](docs/adr/0004-identity-token-endpoints-gateway-and-mapping.md).
 
+## Catalog and the transactional outbox (Phase 2)
+
+| Concern | Implementation | Verified by |
+|---|---|---|
+| Product API | Public `GET /api/v1/products` (paged, max 100 per page; filters for text, category and price range; sorting only on whitelisted fields) and `GET /api/v1/products/{id}`. Non-admins see only `ACTIVE` products. ADMIN can create, replace, merge-patch and archive (`DELETE`) | `ProductApiIT` |
+| Optimistic concurrency | Every response carries `ETag`. `PUT`/`PATCH` require `If-Match`: missing → 428, stale → 412. `@Version` closes the race between check and write | `ProductApiIT`: 8 concurrent patches with one ETag → exactly one 200, seven 412 |
+| Cache-aside (Valkey) | Product by id and the first three listing pages, with TTLs. Reads fill the cache with `SET NX`, so an old snapshot cannot overwrite a newer one. After commit, writes refresh the product entry and bump a listing generation. On any cache error the service reads from PostgreSQL and bypasses the cache for 5 s | `ProductCacheIT`, `CatalogRedisDownIT` (Valkey unreachable: reads, writes and readiness still OK) |
+| Outbox | The event row is written in the same transaction, after the product row lock. The relay claims rows with a database-time lease (`SKIP LOCKED`, oldest unpublished row per aggregate only), publishes outside any transaction with confirms and the mandatory flag, then completes conditionally on the claim token. Failures back off; ambiguous outcomes let the lease expire. Published rows are purged after 7 days ([ADR-0005](docs/adr/0005-outbox-relay-ordering-and-unroutable-events.md)) | `OutboxRelayIT`: 4 concurrent relays → every row published once, per-aggregate order kept. Also stale claim tokens, ACL refusal and unroutable messages. `ProductEventsIT`: `ProductCreated` reaches Inventory's queue |
+| Internal batch read | `GET /internal/v1/products:batch?ids=…` (up to 100 ids) needs a service token with audience `catalog-service` and scope `catalog.products.read`. Always read from PostgreSQL, never from the cache. Never routed by the gateway | `InternalBatchIT` (7 refused token kinds) |
+
+Event contracts are listed in [`docs/events.md`](docs/events.md).
+
 ## Quick start (Windows + Docker Desktop/WSL2, Linux, macOS)
 
 Prerequisites: JDK 21, Docker with Compose v2. Git Bash on Windows for the provisioning script.
@@ -125,7 +144,8 @@ infra/docker/rabbitmq/provision.sh  # idempotent: topology, policies, per-servic
 
 # 4. Integration tests (Testcontainers, needs Docker)
 ./mvnw -pl services/identity-service,services/api-gateway -am verify   # Phase 1, ~2 min
-./mvnw -pl platform/common-messaging verify                            # broker gates, ~10 min
+./mvnw -pl services/catalog-service -am verify                         # Phase 2 (includes broker gates, ~15 min)
+./mvnw -pl platform/common-messaging verify                            # outbox relay + broker gates, ~10 min
 
 # 5. Run Identity and the gateway locally against the Compose infrastructure
 infra/scripts/generate-jwt-keys.sh ../dcp-keys   # prints JWT_SIGNING_KEY_PATH/ID for the .env
@@ -133,7 +153,10 @@ set -a; . infra/docker/.env; set +a
 IDENTITY_DB_URL=jdbc:postgresql://localhost:5432/identity_db ./mvnw -pl services/identity-service spring-boot:run
 IDENTITY_SERVICE_URL=http://localhost:8081 IDENTITY_ISSUER=http://identity-service:8081   IDENTITY_JWKS_URI=http://localhost:8081/.well-known/jwks.json ./mvnw -pl services/api-gateway spring-boot:run
 
-# 6. Stop (keeps data volumes)
+# 6. Run Catalog (port 8082; publishes as catalog-service; add CATALOG_SERVICE_URL=http://localhost:8082 to the gateway)
+CATALOG_DB_URL=jdbc:postgresql://localhost:5432/catalog_db VALKEY_HOST=localhost   IDENTITY_JWKS_URI=http://localhost:8081/.well-known/jwks.json ./mvnw -pl services/catalog-service spring-boot:run
+
+# 7. Stop (keeps data volumes)
 docker compose -f infra/docker/docker-compose.yml down
 ```
 
@@ -148,7 +171,7 @@ platform/   common-events, common-messaging, common-web, common-test, platform-b
 services/   api-gateway, identity, catalog, inventory, order, payment, notification
 infra/docker/   Compose stack, Postgres init, RabbitMQ conf/topology/ACL/provisioning
 infra/scripts/  JWT signing-key generation (keys are written outside the repository)
-docs/adr/   architecture decision records
+docs/adr/   architecture decision records; docs/events.md: message catalogue
 ```
 
 ## Documentation
@@ -157,4 +180,6 @@ docs/adr/   architecture decision records
 - [ADR-0001](docs/adr/0001-technology-versions-and-dependency-management.md) versions,
   [ADR-0002](docs/adr/0002-architecture-microservices-orchestrated-sagas.md) architecture,
   [ADR-0003](docs/adr/0003-quorum-queues-and-broker-managed-retry.md) messaging,
-  [ADR-0004](docs/adr/0004-identity-token-endpoints-gateway-and-mapping.md) identity, gateway and mapping
+  [ADR-0004](docs/adr/0004-identity-token-endpoints-gateway-and-mapping.md) identity, gateway and mapping,
+  [ADR-0005](docs/adr/0005-outbox-relay-ordering-and-unroutable-events.md) outbox relay
+- [`docs/events.md`](docs/events.md): message catalogue

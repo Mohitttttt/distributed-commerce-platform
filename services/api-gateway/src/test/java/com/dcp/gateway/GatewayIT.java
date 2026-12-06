@@ -108,8 +108,10 @@ class GatewayIT extends AbstractGatewayIT {
     void publicRoutesNeedNoToken() {
         assertThat(post("/api/v1/auth/login", null, "{}").status()).isEqualTo(200);
         assertThat(get("/api/v1/products/p-1", null).status()).isEqualTo(200);
+        assertThat(get("/api/v1/categories", null).status()).isEqualTo(200);
+        assertThat(post("/api/v1/categories", null, "{}").status()).as("category writes need a token").isEqualTo(401);
         assertThat(STUB.received()).extracting(DownstreamStub.Received::path)
-                .containsExactly("/api/v1/auth/login", "/api/v1/products/p-1");
+                .containsExactly("/api/v1/auth/login", "/api/v1/products/p-1", "/api/v1/categories");
     }
 
     @Test

@@ -1,4 +1,4 @@
-# Identity service (PROJECT_SPEC.md Â§4.2, Â§9). Secrets have no defaults: startup fails if they are
+# Identity service (PROJECT_SPEC.md §4.2, §9). Secrets have no defaults: startup fails if they are
 # missing. Values come from infra/docker/.env (see .env.example).
 server:
   port: 8081

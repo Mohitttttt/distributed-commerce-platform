@@ -1,0 +1,104 @@
+# Catalog service (PROJECT_SPEC.md §4.3). Secrets have no defaults: startup fails if they are
+# missing. Values come from infra/docker/.env (see .env.example).
+server:
+  port: 8082
+  shutdown: graceful
+  max-http-request-header-size: 16KB
+  tomcat:
+    max-swallow-size: 1MB
+
+spring:
+  application:
+    name: catalog-service
+  threads:
+    virtual:
+      enabled: false
+  datasource:
+    url: ${CATALOG_DB_URL:jdbc:postgresql://localhost:5432/catalog_db}
+    username: ${CATALOG_DB_USER}
+    password: ${CATALOG_DB_PASSWORD}
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate.jdbc.time_zone: UTC
+  flyway:
+    enabled: true
+  data:
+    redis:
+      host: ${VALKEY_HOST:localhost}
+      port: ${VALKEY_PORT:6379}
+      password: ${VALKEY_PASSWORD}
+      # Short: a slow or absent cache must cost little before reads fall back to PostgreSQL.
+      timeout: 200ms
+      connect-timeout: 200ms
+  rabbitmq:
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    virtual-host: dcp
+    # The service's own broker identity: may write only catalog.product-* to commerce.events (§9.2).
+    username: ${CATALOG_RABBITMQ_USER:catalog-service}
+    password: ${CATALOG_RABBITMQ_PASSWORD}
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    # Topology is declared centrally by the administrator (§7.5); never declare anything.
+    dynamic: false
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
+
+dcp:
+  security:
+    issuer: ${IDENTITY_ISSUER:http://identity-service:8081}
+    jwk-set-uri: ${IDENTITY_JWKS_URI:http://identity-service:8081/.well-known/jwks.json}
+    service-name: catalog-service
+    user-audience: dcp-api
+  outbox:
+    producer: catalog-service
+    # Only routes no service subscribes to yet may be unroutable without a retry (ADR-0005).
+    # ProductCreated is bound to Inventory's queue: if that binding is missing it is retried.
+    subscriber-optional-routes:
+      - commerce.events/catalog.product-updated
+      - commerce.events/catalog.product-archived
+  catalog:
+    product-ttl: 10m
+    list-ttl: 2m
+    cached-list-pages: 3
+    cache-cooldown: 5s
+
+management:
+  endpoints:
+    access:
+      default: none
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      access: read-only
+      probes:
+        enabled: true
+    info:
+      access: read-only
+    prometheus:
+      access: read-only
+  health:
+    # Readiness must not fail because the cache is down: reads fall back to PostgreSQL (§4.3).
+    redis:
+      enabled: false
+  metrics:
+    tags:
+      service: catalog-service
+
+springdoc:
+  paths-to-match: /api/**
+  api-docs:
+    path: /v3/api-docs
+
+logging:
+  level:
+    root: INFO
