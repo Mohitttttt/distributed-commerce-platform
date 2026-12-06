@@ -5,7 +5,6 @@ import com.dcp.messaging.inbox.InboxHandlers.Registration;
 import com.rabbitmq.client.Channel;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.io.IOException;
-import java.util.Objects;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.amqp.core.Message;
@@ -79,18 +78,17 @@ public class InboxDispatcher implements ChannelAwareMessageListener {
             JsonNode root = json.readTree(message.getBody());
             JsonNode typeNode = root.get("messageType");
             type = typeNode == null || !typeNode.isString() ? "unknown" : typeNode.asString();
-            Registration<?> registration = handlers.find(type).orElse(null);
-            if (registration == null) {
+            if (!handlers.knows(type)) {
                 return reject(type, properties, "unknown message type");
+            }
+            Registration<?> registration = handlers.find(type, properties.getReceivedExchange(),
+                    properties.getReceivedRoutingKey()).orElse(null);
+            if (registration == null) {
+                return reject(type, properties, "arrived as " + properties.getReceivedExchange() + "/"
+                        + properties.getReceivedRoutingKey() + ", contract requires " + handlers.routes(type));
             }
             if (root.path("schemaVersion").asInt(-1) != registration.contract().schemaVersion()) {
                 return reject(type, properties, "unsupported schema version " + root.path("schemaVersion"));
-            }
-            if (!Objects.equals(properties.getReceivedExchange(), registration.contract().exchange())
-                    || !Objects.equals(properties.getReceivedRoutingKey(), registration.contract().routingKey())) {
-                return reject(type, properties, "arrived as " + properties.getReceivedExchange() + "/"
-                        + properties.getReceivedRoutingKey() + ", contract requires "
-                        + registration.contract().exchange() + "/" + registration.contract().routingKey());
             }
             return dispatch(registration, root, type);
         } catch (JacksonException | IllegalArgumentException malformed) {

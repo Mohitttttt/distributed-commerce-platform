@@ -76,13 +76,52 @@ the status query (ADR-0006 §4).
 **Status query.** `GET /internal/v1/reservations?orderId=` (scope `inventory.reservations.read`)
 returns the same snapshot as `OrderFenced`.
 
+## Payment commands and replies (contracts since Phase 4)
+
+Defined in `com.dcp.events.payment` (`PaymentContracts`, `PaymentMessages`), schema version 1. Order
+publishes these since Phase 4; Payment consumes them from Phase 5 (until then Phase 4 tests play
+Payment). The identity fields match Inventory's: `orderId`, `sagaId`, `step`, `sagaGeneration`,
+`operationKey`. Replies use aggregate `PaymentOrder` / `orderId`.
+
+| Message | Exchange / routing key | Payload / notes |
+|---|---|---|
+| `FenceOrder` | `commerce.commands` / `payment.fence` | Same shape as Inventory's fence |
+| `AuthorizePayment` | `commerce.commands` / `payment.authorize` | `customerId`, `amount`, `currency` |
+| `CapturePayment` | `commerce.commands` / `payment.capture` | |
+| `VoidPayment` | `commerce.commands` / `payment.void` | |
+| `RefundPayment` | `commerce.commands` / `payment.refund` | `amount`, `currency`, `refundAttemptId` (= the operation key) |
+| `OrderFenced` | `commerce.replies` / `order.payment-fenced` | `acceptedGeneration` plus a snapshot: payment (`status`, `version`, accepted generation, amount, currency, authorization expiry) and recent receipts |
+| `OrderFenceRejected` | `commerce.replies` / `order.payment-fence-rejected` | `reason`, `acceptedGeneration` |
+| `PaymentAuthorized` | `commerce.replies` / `order.payment-authorized` | `paymentId`, `authorizationExpiresAt` |
+| `PaymentDeclined` | `commerce.replies` / `order.payment-declined` | `reason` |
+| `PaymentCaptured` | `commerce.replies` / `order.payment-captured` | `paymentId` |
+| `PaymentCaptureFailed` | `commerce.replies` / `order.payment-capture-failed` | `reason` |
+| `PaymentVoided` | `commerce.replies` / `order.payment-voided` | `resultingStatus` |
+| `PaymentVoidRejected` | `commerce.replies` / `order.payment-void-rejected` | `reason` (`ALREADY_CAPTURED` turns the void into a refund) |
+| `PaymentRefunded` | `commerce.replies` / `order.payment-refunded` | `refundAttemptId` |
+| `PaymentRefundFailed` | `commerce.replies` / `order.payment-refund-failed` | `refundAttemptId`, `reason` |
+| `StaleSagaCommandRejected` | `commerce.replies` / `order.payment-stale-command-rejected` | `commandType`, `acceptedGeneration` |
+
+`OrderFenced`, `OrderFenceRejected` and `StaleSagaCommandRejected` share their type name with
+Inventory's. Order's consumer selects the handler by the delivery's routing key (ADR-0007 §5).
+
+## Order events (Phase 4)
+
+Defined in `com.dcp.events.order.OrderEvents`, schema version 1, published by order-service on
+`commerce.events` with aggregate `Order` / `orderId`. Notification consumes them from Phase 6
+(`notification.events.q`).
+
+| Message | Routing key | Payload |
+|---|---|---|
+| `OrderConfirmed` | `order.confirmed` | `orderId, customerId, status, totalAmount, currency, reason, sagaGeneration` |
+| `OrderRejected` | `order.rejected` | Same; `reason` is the reservation failure |
+| `OrderCancelled` | `order.cancelled` | Same; `reason` is the cancellation trigger |
+| `OrderRefunded` | `order.refunded` | Same (emitted by the refund saga, Phase 5) |
+| `OrderReconciliationRequired` | `order.reconciliation-required` | `orderId, caseId, sagaId, reason, caseStatus, orderStatus` |
+
 ## Planned
 
 These messages are fixed by the topology in `infra/docker/rabbitmq/topology.json` and by
 `PROJECT_SPEC.md` §6–§7. They are documented here in the phase that implements them:
 
-- **Payment commands** (Phase 5): `payment.authorize`, `capture`, `void`, `refund`, `fence`.
-- **Payment replies to Order:** `order.payment-*`.
-- **Order events:** `order.confirmed`, `order.rejected`, `order.cancelled`, `order.refunded`,
-  `order.reconciliation-required`.
 - **Identity events:** `identity.user-registered`.

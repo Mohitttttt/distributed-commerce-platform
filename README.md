@@ -4,15 +4,18 @@ A Java 21 / Spring Boot microservices platform for placing, cancelling and refun
 **orchestrated sagas**, a **transactional outbox**, and **RabbitMQ quorum queues** with
 broker-managed retry, designed to run entirely on one **8 GB laptop** (Docker capped at 4 GB).
 
-> **Status: Phases 0–3 complete.** Phase 0: infrastructure, messaging topology and broker
+> **Status: Phases 0–4 complete.** Phase 0: infrastructure, messaging topology and broker
 > security, verified. Phase 1: the Identity service, the API gateway and service-to-service
 > security. Phase 2: the Catalog service with a Valkey cache and the shared transactional
 > outbox relay, publishing product events to RabbitMQ under its own broker identity. Phase 3: the
 > Inventory service, the first saga participant: reservations with leases, per-order generation
 > fencing, operation receipts, a lease sweeper and the shared message consumer, with the
-> no-oversell guarantee (R1) and the fence races tested under real concurrency. Every phase is
-> tested against real PostgreSQL, Valkey and RabbitMQ. Order (the saga orchestrator), Payment and
-> Notification are still skeletons, so no order flows end to end yet;
+> no-oversell guarantee (R1) and the fence races tested under real concurrency. Phase 4: the
+> Order service and its saga orchestrator: idempotent order placement, a placement saga that
+> fences both participants before any business command, atomic handoff to cancellation with
+> compensation derived from fence snapshots, database-time deadlines and reconciliation cases.
+> Every phase is tested against real PostgreSQL, Valkey and RabbitMQ. Payment does not exist yet
+> (Phase 5; Order's tests play it as a double), and Notification is a skeleton;
 > [`PROJECT_SPEC.md`](PROJECT_SPEC.md) §16 lists the remaining phases.
 
 ## Architecture
@@ -99,6 +102,12 @@ RabbitMQ **182 MiB** of 512 MiB. The Phase 3 smoke run used packaged Identity, C
 PostgreSQL 51 MiB, RabbitMQ 92 MiB and Valkey 8 MiB. JVM working sets were not captured reliably
 in that run: Windows had trimmed the idle processes to a few MiB, so no figure is given.
 
+Phase 4 integration tests (Order with the provisioned broker, including 30 orders each raced by
+three handoff triggers and 8 concurrent requests sharing one idempotency key) peaked at
+PostgreSQL **73 MiB** of 384 MiB and RabbitMQ **167 MiB** of 512 MiB (sampled every ~2 s across
+the whole order-service run). No packaged smoke run of Order yet: Payment, which it needs to
+complete an order end to end, arrives in Phase 5.
+
 ### Broker behaviour verified on RabbitMQ 4.4.1 (ADR-0003 gates)
 
 | Gate | Verified |
@@ -148,6 +157,23 @@ Event contracts are listed in [`docs/events.md`](docs/events.md).
 | Consumer (`common-messaging`) | Manual acknowledgement. The `processed_message` dedup row, the effect, the receipt and the reply outbox row commit together. Failures settle with `basic.reject` (requeue for transient, dead-letter for permanent), never `basic.nack`. A type is accepted only on its contract's routing key. A missing queue stops the service from starting | `InboxConsumerIT`: duplicates, broker-delayed retry with rollback, dead-lettering (`x-death` reason `rejected`), wrong routing key, missing queue. `InventoryMessagingIT`: a saga's commands and replies through the broker, `ProductCreated` → stock item |
 | Admin and internal API | `GET /api/v1/inventory/{sku}` and `POST …/adjustments` (ADMIN, `Idempotency-Key`: same key and request replay the stored response; a different request gets 422; a correction can never take reserved stock). `GET /internal/v1/reservations?orderId=` (scope `inventory.reservations.read`) returns generation, reservation and receipts for reconciliation | `InventoryApiIT`; Phase 3 smoke run through the gateway |
 
+## Order: the saga orchestrator (Phase 4)
+
+| Concern | Implementation | Verified by |
+|---|---|---|
+| Idempotent placement (R3) | `POST /api/v1/orders` needs an `Idempotency-Key`, scoped per user. The request is validated, then priced from one Catalog batch call (service token, 2 s timeout). The order, its lines, the generation-1 saga, its fences and the key's stored response commit in one transaction. The same key and body replays the stored response (`Idempotent-Replayed: true`); a different body gets 422; a Catalog outage gets 503 with `Retry-After` and leaves the key retryable (F18) | `OrderApiIT`: replay without a second Catalog call, 8 concurrent requests with one key create one order, outage, validation, ownership (others get 404) |
+| Fence first | A saga starts at `FENCE_PARTICIPANTS`. No business command is written until Inventory and Payment both acknowledge the fence at the saga's generation and control operation. A rejected or mismatched fence suspends the saga and opens an `INTENT_CONFLICT` case for an operator | `PlacementSagaIT`, `CancellationSagaIT` |
+| Handoff (R11, F31) | One transaction, under the order-row lock: the placement becomes `HANDED_OFF`, the generation increments (append-only history), the order becomes `CANCELLING`, and a `CANCELLATION` saga starts with only the two new fences. A partial unique index allows one active saga per order; a trigger keeps intent immutable and final statuses final | `CancellationSagaIT`: 30 orders each raced by customer cancel, `PaymentDeclined` and the pre-commit deadline → exactly one cancellation each; direct SQL against the guards is refused |
+| Compensation | Derived after both fences, from the predecessor's steps **and** the fence snapshots, so effects the placement never saw are undone too (F36): release or restock, void or refund. A void of captured funds becomes a refund in the same cancellation. `CANCELLED` only when every compensation succeeded | `CancellationSagaIT`, `TimingsAndCompensationTest` |
+| Deadlines (R9, F35) | Database time only. The reservation lease is `created_at + pre-commit-deadline + safety-margin`. A lost reply re-issues the same command (same operation key). An exhausted reserve or authorize hands off; an exhausted fence, commit or capture opens `OUTCOME_UNRESOLVED` and is never guessed. `PaymentAuthorized` with less lease than `required-commit-lease` hands off instead of committing. Timing rules that could break an invariant stop the service at startup | `SagaRulesTest`, `TimingsAndCompensationTest` (152 s threshold at −1 s / = / +1 s), `PlacementSagaIT`, `CancellationSagaIT` |
+| Stale and duplicate replies (R2, F17, F27) | A reply advances the saga only if its saga, generation and in-flight step all match. Anything else is stored as a participant observation and changes nothing | `PlacementSagaIT`; `OrderMessagingIT`: a duplicate delivery has one effect |
+| Messaging | Commands to `inventory.*` and `payment.*`, events `order.confirmed / rejected / cancelled / refunded / reconciliation-required`, all through the outbox. Inventory and Payment both send `OrderFenced`; the consumer selects the handler by routing key ([ADR-0007](docs/adr/0007-order-saga-orchestration-handoff-and-deadlines.md)) | `OrderMessagingIT`: participant doubles under their own broker identities drive an order to `CONFIRMED`, and `OrderConfirmed` reaches `notification.events.q`; `InboxHandlersTest` |
+
+The state machines (§5.2, §6.2.4, §6.2.5) and the handoff-trigger table are tested exhaustively:
+every (from, to, actor) combination is either the specified transition or refused. Status
+queries, the reconciliation job, admin refunds and operator endpoints arrive with Payment in
+Phase 5 (ADR-0007 lists the deviations).
+
 ## Quick start (Windows + Docker Desktop/WSL2, Linux, macOS)
 
 Prerequisites: JDK 21, Docker with Compose v2. Git Bash on Windows for the provisioning script.
@@ -168,6 +194,7 @@ infra/docker/rabbitmq/provision.sh  # idempotent: topology, policies, per-servic
 ./mvnw -pl services/catalog-service -am verify                         # Phase 2 (includes broker gates, ~15 min)
 ./mvnw -pl platform/common-messaging verify                            # outbox relay, consumer + broker gates, ~12 min
 ./mvnw -pl services/inventory-service -am verify                       # Phase 3 (R1, fence and sweeper races)
+./mvnw -pl services/order-service -am verify                           # Phase 4 (saga, handoff races, R3)
 
 # 5. Run Identity and the gateway locally against the Compose infrastructure
 infra/scripts/generate-jwt-keys.sh ../dcp-keys   # prints JWT_SIGNING_KEY_PATH/ID for the .env

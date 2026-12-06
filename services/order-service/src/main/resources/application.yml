@@ -1,0 +1,118 @@
+# Order service (PROJECT_SPEC.md §4.5, §6). Secrets have no defaults: startup fails if they are
+# missing. Values come from infra/docker/.env (see .env.example).
+server:
+  port: 8084
+  shutdown: graceful
+  max-http-request-header-size: 16KB
+  tomcat:
+    max-swallow-size: 1MB
+
+spring:
+  application:
+    name: order-service
+  threads:
+    virtual:
+      enabled: false
+  datasource:
+    url: ${ORDER_DB_URL:jdbc:postgresql://localhost:5432/order_db}
+    username: ${ORDER_DB_USER}
+    password: ${ORDER_DB_PASSWORD}
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+  flyway:
+    enabled: true
+  rabbitmq:
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    virtual-host: dcp
+    # The service's own broker identity: reads order.replies.q, writes inventory.* and payment.*
+    # commands and order.* events (§7.1, §9.2).
+    username: ${ORDER_RABBITMQ_USER:order-service}
+    password: ${ORDER_RABBITMQ_PASSWORD}
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    # Topology is declared centrally by the administrator (§7.5); never declare anything.
+    dynamic: false
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
+
+dcp:
+  security:
+    issuer: ${IDENTITY_ISSUER:http://identity-service:8081}
+    jwk-set-uri: ${IDENTITY_JWKS_URI:http://identity-service:8081/.well-known/jwks.json}
+    service-name: order-service
+    user-audience: dcp-api
+  outbox:
+    producer: order-service
+  inbox:
+    consumer: order-service
+    queues:
+      - order.replies.q
+    concurrency: 2
+    prefetch: 10
+  # Saga timing (§6.7). Startup fails unless safety-margin >= required-commit-lease,
+  # pre-commit-deadline >= 2 x step-timeout x max-step-attempts,
+  # authorization-ttl > pre-commit-deadline + safety-margin + outcome-resolution-window and
+  # claim-ttl > 2 x status-query-timeout.
+  saga:
+    step-timeout: 30s
+    max-step-attempts: 3
+    pre-commit-deadline: 5m
+    outcome-resolution-window: 30m
+    compensation-retry-window: 1h
+    commit-lease-margin: 60s
+  inventory:
+    reservation:
+      safety-margin: 5m
+  time:
+    max-clock-skew: 2s
+  payment:
+    authorization-ttl: 7d
+  reconciliation:
+    claim-ttl: 2m
+    status-query-timeout: 5s
+  order:
+    idempotency-ttl: 24h
+    catalog:
+      base-url: ${CATALOG_SERVICE_URL:http://catalog-service:8082}
+      timeout: 2s
+      attempts: 2
+    scheduler:
+      enabled: true
+      interval: 1s
+      batch-size: 100
+    service-client:
+      token-uri: ${IDENTITY_TOKEN_URI:http://identity-service:8081/oauth2/token}
+      client-id: order-service
+      client-secret: ${ORDER_SERVICE_CLIENT_SECRET}
+
+management:
+  endpoints:
+    access:
+      default: none
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      access: read-only
+      probes:
+        enabled: true
+    info:
+      access: read-only
+    prometheus:
+      access: read-only
+  metrics:
+    tags:
+      service: order-service
+
+springdoc:
+  paths-to-match: /api/**
+  api-docs:
+    path: /v3/api-docs
+
+logging:
+  level:
+    root: INFO
