@@ -38,6 +38,10 @@
         <springdoc.version>3.2.1</springdoc.version>
         <!-- Build guard: minimum Maven version (wrapper pins exactly 3.10.2) -->
         <dcp.minimum-maven.version>3.10.2</dcp.minimum-maven.version>
+        <!-- Bounded test JVMs (surefire and failsafe read argLine): the host has 8 GB RAM and Docker
+             is capped at 4 GB, so an unbounded fork (default heap = 25% of RAM) can exhaust native
+             memory while Testcontainers runs (observed in Phase 5: malloc failure in the fork). -->
+        <argLine>-Xmx640m -Xss512k -XX:MaxMetaspaceSize=256m -XX:ReservedCodeCacheSize=96m -XX:+UseSerialGC -XX:TieredStopAtLevel=1</argLine>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
     </properties>

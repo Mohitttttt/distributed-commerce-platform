@@ -66,6 +66,9 @@ public abstract class AbstractOrderIT {
 
     protected static CatalogStub catalog;
 
+    /** Participant status queries for reconciliation (§6.8.2 step 3). */
+    protected static ParticipantStub participants;
+
     @DynamicPropertySource
     static void infrastructure(DynamicPropertyRegistry registry) throws Exception {
         PostgreSQLContainer postgres = SharedContainers.postgres();
@@ -87,6 +90,12 @@ public abstract class AbstractOrderIT {
         registry.add("dcp.order.service-client.token-uri", () -> catalog.baseUrl() + "/oauth2/token");
         registry.add("dcp.order.service-client.client-secret", () -> "test-only-secret");
         registry.add("dcp.order.scheduler.enabled", () -> "false");
+        participants = ParticipantStub.shared();
+        registry.add("dcp.order.reconciliation.inventory-url", participants::baseUrl);
+        registry.add("dcp.order.reconciliation.payment-url", participants::baseUrl);
+        registry.add("dcp.order.reconciliation.job.enabled", () -> "false");
+        registry.add("dcp.order.reconciliation.sweep.enabled", () -> "false");
+        registry.add("dcp.reconciliation.status-query-timeout", () -> "2s");
     }
 
     // ---- fixtures ---------------------------------------------------------------------------

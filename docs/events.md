@@ -76,11 +76,11 @@ the status query (ADR-0006 §4).
 **Status query.** `GET /internal/v1/reservations?orderId=` (scope `inventory.reservations.read`)
 returns the same snapshot as `OrderFenced`.
 
-## Payment commands and replies (contracts since Phase 4)
+## Payment commands and replies (Phase 5)
 
 Defined in `com.dcp.events.payment` (`PaymentContracts`, `PaymentMessages`), schema version 1. Order
-publishes these since Phase 4; Payment consumes them from Phase 5 (until then Phase 4 tests play
-Payment). The identity fields match Inventory's: `orderId`, `sagaId`, `step`, `sagaGeneration`,
+has published these since Phase 4. Since Phase 5, payment-service consumes them from
+`payment.commands.q`. The identity fields match Inventory's: `orderId`, `sagaId`, `step`, `sagaGeneration`,
 `operationKey`. Replies use aggregate `PaymentOrder` / `orderId`.
 
 | Message | Exchange / routing key | Payload / notes |
@@ -104,6 +104,25 @@ Payment). The identity fields match Inventory's: `orderId`, `sagaId`, `step`, `s
 
 `OrderFenced`, `OrderFenceRejected` and `StaleSagaCommandRejected` share their type name with
 Inventory's. Order's consumer selects the handler by the delivery's routing key (ADR-0007 §5).
+
+**A pending refund across a fence (Phase 5, ADR-0008 §1).** A refund is asynchronous:
+`RefundPayment` starts one durable attempt and is answered when that attempt settles. If a successor
+fences the order while the attempt is pending, the attempt is held and does not change the payment.
+The successor's fence snapshot shows `REFUND_PENDING`, so it sends `RefundPayment` itself. That
+command adopts the same attempt (never a second refund), and `PaymentRefunded` or
+`PaymentRefundFailed` answers the successor's saga and generation. A re-issue from the superseded
+saga gets `StaleSagaCommandRejected`.
+
+**Fence-only `CLOSE` (Phase 5, ADR-0008 §4).** A reconciliation case closed by an operator sends
+`FenceOrder` to both participants with `sagaId = null`, `caseId` set and `controlOperationId = caseId`.
+The `OrderFenced` and `OrderFenceRejected` replies echo `caseId`, and order-service routes them to the
+case rather than to a saga.
+
+**Status queries (not messages).** Reconciliation reads `GET /internal/v1/reservations?orderId=` and
+`GET /internal/v1/payments?orderId=`. These need service tokens (`inventory.reservations.read`,
+`payment.payments.read`) and are never routed by the gateway. Each response has the same snapshot
+shape as `OrderFenced`: the accepted generation, the last control operation, the aggregate and its
+recent operation receipts.
 
 ## Order events (Phase 4)
 

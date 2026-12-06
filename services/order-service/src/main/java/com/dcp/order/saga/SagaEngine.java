@@ -10,6 +10,10 @@ import com.dcp.events.payment.PaymentContracts;
 import com.dcp.events.payment.PaymentMessages;
 import com.dcp.messaging.outbox.OutboxWriter;
 import com.dcp.order.domain.CompensationPlan;
+import com.dcp.order.domain.IntentValidation;
+import com.dcp.order.domain.IntentValidation.SagaIntent;
+import com.dcp.order.domain.ReconciliationBudget;
+import com.dcp.order.domain.ReconciliationMatrix;
 import com.dcp.order.domain.OrderStatus;
 import com.dcp.order.domain.SagaStatus;
 import com.dcp.order.domain.SagaTimings;
@@ -26,6 +30,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.EnumMap;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -62,15 +67,17 @@ public class SagaEngine {
     private final SagaTimings timings;
     private final Clock clock;
     private final MeterRegistry meters;
+    private final ReconciliationBudget budget;
 
     public SagaEngine(SagaRepository repository, OutboxWriter outbox, JsonMapper json, SagaTimings timings, Clock clock,
-                      MeterRegistry meters) {
+                      MeterRegistry meters, ReconciliationBudget budget) {
         this.repository = repository;
         this.outbox = outbox;
         this.json = json;
         this.timings = timings;
         this.clock = clock;
         this.meters = meters;
+        this.budget = budget;
     }
 
     // =============================================================================================
@@ -98,6 +105,7 @@ public class SagaEngine {
             repository.resolveCaseBySaga(placement.id(), "HANDOFF", ACTOR);
             repository.insertCaseEvent(UuidV7.generate(clock), c.id(), "RESOLVED_HANDOFF", ACTOR, null);
         });
+        repository.requireNoActiveSaga(order.id());
         UUID successorId = UuidV7.generate(clock);
         long generation = repository.incrementGeneration(order.id(), order.status(), OrderStatus.CANCELLING,
                 trigger.name(), ACTOR, null, placement.id(), successorId);
@@ -132,6 +140,79 @@ public class SagaEngine {
 
     /** {@code REQUESTED}: recorded while the placement is still fencing; applied when both fences are back. */
     public enum CancelOutcome { HANDED_OFF, REQUESTED, ALREADY_CANCELLING, CONFLICT }
+
+    /**
+     * Refund succession (§5.2.2, §6.2.6, F32): a {@code CONFIRMED} order with no active saga and no
+     * unresolved case, whose placement completed {@code CONFIRMED} (or was quarantined and then closed
+     * with I1 proven), moves to {@code REFUND_PENDING}; the {@code REFUND} saga starts by fencing.
+     *
+     * @return the refund saga, or empty when the order cannot be refunded now
+     */
+    public Optional<UUID> startRefund(OrderRow lockedOrder, String actor) {
+        if (lockedOrder.status() != OrderStatus.CONFIRMED || repository.unresolvedCase(lockedOrder.id()).isPresent()) {
+            return Optional.empty();
+        }
+        List<SagaRow> sagas = repository.sagasOf(lockedOrder.id());
+        if (sagas.stream().anyMatch(s -> s.status().isActive())) {
+            return Optional.empty();
+        }
+        Optional<SagaRow> placement = sagas.stream().filter(s -> s.type() == SagaType.PLACEMENT).findFirst();
+        boolean confirmed = placement.isPresent() && placement.get().status() == SagaStatus.COMPLETED
+                && "CONFIRMED".equals(placement.get().finalOutcome());
+        boolean closedAfterQuarantine = placement.isPresent() && placement.get().status() == SagaStatus.QUARANTINED
+                && repository.orderClosedWithInvariantProven(lockedOrder.id());
+        if (!confirmed && !closedAfterQuarantine) {
+            return Optional.empty();
+        }
+        repository.requireNoActiveSaga(lockedOrder.id());
+        UUID refundId = UuidV7.generate(clock);
+        long generation = repository.incrementGeneration(lockedOrder.id(), OrderStatus.CONFIRMED,
+                OrderStatus.REFUND_PENDING, Trigger.ADMIN_REFUND.name(), actor, null, placement.get().id(), refundId);
+        repository.insertSuccessor(refundId, lockedOrder.id(), generation, SagaType.REFUND, Trigger.ADMIN_REFUND,
+                placement.get().id(), timings.compensationRetryWindow());
+        startFences(reload(lockedOrder), repository.findSaga(refundId).orElseThrow(), null);
+        meters.counter("order_refunds_started").increment();
+        return Optional.of(refundId);
+    }
+
+    /**
+     * Invariant repair (§6.8.6): a final {@code CANCELLED}/{@code REFUNDED} order that violates I2/I4
+     * gets a repair saga of its owner's type; the order state does not change.
+     */
+    public UUID startRepair(OrderRow lockedOrder, SagaRow lastCompleted) {
+        repository.requireNoActiveSaga(lockedOrder.id());
+        SagaType type = lockedOrder.status().owner();
+        UUID repairId = UuidV7.generate(clock);
+        long generation = repository.incrementGeneration(lockedOrder.id(), lockedOrder.status(), lockedOrder.status(),
+                Trigger.INVARIANT_REPAIR.name(), ACTOR, null, lastCompleted.id(), repairId);
+        repository.insertSuccessor(repairId, lockedOrder.id(), generation, type, Trigger.INVARIANT_REPAIR,
+                lastCompleted.id(), timings.compensationRetryWindow());
+        startFences(reload(lockedOrder), repository.findSaga(repairId).orElseThrow(), null);
+        meters.counter("order_invariant_repairs", "type", type.name()).increment();
+        return repairId;
+    }
+
+    /**
+     * {@code ASSIGN_INTENT} (§6.8.8 step 5): the successor's type comes from the order state's owner,
+     * never from the quarantined row; a placement-owned order moves to {@code CANCELLING}. Only the two
+     * fences are emitted; steps are derived from their snapshots.
+     */
+    public UUID assignIntent(OrderRow lockedOrder, UUID quarantinedSagaId, UUID caseId, String actor) {
+        boolean placementOwned = OrderStatus.HANDOFF_SOURCES.contains(lockedOrder.status());
+        SagaType type = placementOwned ? SagaType.CANCELLATION : lockedOrder.status().owner();
+        if (type == SagaType.PLACEMENT) {
+            throw new IllegalStateException("A " + lockedOrder.status() + " order gets no assigned saga; use CLOSE");
+        }
+        repository.requireNoActiveSaga(lockedOrder.id());
+        OrderStatus target = placementOwned ? OrderStatus.CANCELLING : lockedOrder.status();
+        UUID sagaId = UuidV7.generate(clock);
+        long generation = repository.incrementGeneration(lockedOrder.id(), lockedOrder.status(), target,
+                Trigger.OPERATOR_ASSIGNED.name(), actor, caseId, quarantinedSagaId, sagaId);
+        repository.insertSuccessor(sagaId, lockedOrder.id(), generation, type, Trigger.OPERATOR_ASSIGNED,
+                quarantinedSagaId, timings.compensationRetryWindow());
+        startFences(reload(lockedOrder), repository.findSaga(sagaId).orElseThrow(), null);
+        return sagaId;
+    }
 
     // =============================================================================================
     // Replies
@@ -262,6 +343,9 @@ public class SagaEngine {
                 return;
             }
             SagaRow saga = reload(ctx.saga());
+            if (repository.step(saga.id(), Step.REFUND_PAYMENT).isPresent()) {
+                return;
+            }
             repository.insertStep(saga.id(), Step.REFUND_PAYMENT, StepStatus.PENDING, null,
                     UuidV7.generate(clock).toString());
             issue(ctx.order(), saga, Step.REFUND_PAYMENT, ctx.causationId());
@@ -317,9 +401,12 @@ public class SagaEngine {
      */
     public void stepDeadline(UUID orderId, UUID sagaId, Step step) {
         Optional<OrderRow> order = repository.lockOrder(orderId);
-        Optional<SagaRow> active = repository.activeSaga(orderId);
-        if (order.isEmpty() || active.isEmpty() || !active.get().id().equals(sagaId)
-                || active.get().status() != SagaStatus.RUNNING) {
+        if (order.isEmpty()) {
+            return;
+        }
+        Optional<SagaRow> active = loadActive(order.get());
+        if (active.isEmpty() || !active.get().id().equals(sagaId) || active.get().status() != SagaStatus.RUNNING
+                || !intentValid(order.get(), active.get())) {
             return;
         }
         SagaRow saga = active.get();
@@ -352,12 +439,15 @@ public class SagaEngine {
     /** F5: the pre-commit deadline passed before {@code CommitInventory} was issued. */
     public void preCommitDeadline(UUID orderId) {
         Optional<OrderRow> order = repository.lockOrder(orderId);
-        Optional<SagaRow> active = repository.activeSaga(orderId);
-        if (order.isEmpty() || active.isEmpty() || active.get().type() != SagaType.PLACEMENT
+        if (order.isEmpty()) {
+            return;
+        }
+        Optional<SagaRow> active = loadActive(order.get());
+        if (active.isEmpty() || active.get().type() != SagaType.PLACEMENT
                 || active.get().status() != SagaStatus.RUNNING
                 || active.get().currentStep() == Step.Stage.FENCE_PARTICIPANTS
                 || !repository.deadlinePassed(active.get().windowDeadlineAt())
-                || !CUSTOMER_CANCELLABLE.contains(order.get().status())) {
+                || !CUSTOMER_CANCELLABLE.contains(order.get().status()) || !intentValid(order.get(), active.get())) {
             return;
         }
         handoff(order.get(), active.get(), Trigger.PRE_COMMIT_DEADLINE, null);
@@ -380,8 +470,20 @@ public class SagaEngine {
             observe(envelope, orderId, sagaId, generation, stepName, "UNKNOWN_ORDER");
             return;
         }
+        if (repository.unresolvedCase(orderId).filter(c -> "INTENT_UNAVAILABLE".equals(c.reason())).isPresent()) {
+            // §6.8.8 rule 1: a quarantined/unvalidated order applies no reply; it is only recorded.
+            observe(envelope, orderId, sagaId, generation, stepName, "SUSPENDED_SAGA");
+            return;
+        }
         Optional<Step> step = parseStep(stepName);
-        Optional<SagaRow> active = repository.activeSaga(orderId);
+        Optional<SagaRow> active;
+        try {
+            active = repository.activeSaga(orderId);
+        } catch (IllegalArgumentException | NullPointerException unreadable) {
+            failClosed(order.get(), "F34: saga row cannot be interpreted (" + unreadable.getMessage() + ")");
+            observe(envelope, orderId, sagaId, generation, stepName, "SUSPENDED_SAGA");
+            return;
+        }
         if (step.isEmpty() || active.isEmpty() || !active.get().id().equals(sagaId)
                 || (generation != null && active.get().generation() != generation)) {
             observe(envelope, orderId, sagaId, generation, stepName, "STALE_SAGA");
@@ -403,7 +505,55 @@ public class SagaEngine {
             }
             return;
         }
+        if (!intentValid(order.get(), active.get())) {
+            observe(envelope, orderId, sagaId, generation, stepName, "SUSPENDED_SAGA");
+            return;
+        }
         action.accept(new Context(envelope, order.get(), active.get(), row.get()));
+    }
+
+    // =============================================================================================
+    // Fail closed (F28, F34, §6.8.8)
+    // =============================================================================================
+
+    /** The active saga, or empty after failing closed when its row cannot be interpreted (F34). */
+    private Optional<SagaRow> loadActive(OrderRow order) {
+        try {
+            return repository.activeSaga(order.id());
+        } catch (IllegalArgumentException | NullPointerException unreadable) {
+            failClosed(order, "F34: saga row cannot be interpreted (" + unreadable.getMessage() + ")");
+            return Optional.empty();
+        }
+    }
+
+    /** V2–V5 before deriving a command or applying a reply; an invalid intent fails closed (F28). */
+    private boolean intentValid(OrderRow order, SagaRow saga) {
+        SagaIntent predecessor = saga.predecessorId() == null ? null
+                : repository.findSaga(saga.predecessorId()).map(SagaEngine::intent).orElse(null);
+        Map<Step, StepStatus> steps = new EnumMap<>(Step.class);
+        stepsOf(saga.id()).forEach((step, row) -> steps.put(step, row.status()));
+        Optional<String> invalid = IntentValidation.validateIntent(intent(saga), predecessor, steps, order.status());
+        invalid.ifPresent(reason -> failClosed(order, "F28: " + reason));
+        return invalid.isEmpty();
+    }
+
+    public static SagaIntent intent(SagaRow saga) {
+        return new SagaIntent(saga.id(), saga.type(), saga.trigger(), saga.type().targetOutcome(), saga.status(),
+                saga.currentStep(), saga.predecessorId());
+    }
+
+    /**
+     * §6.8.8 rule 2: no command, no step change, order unchanged; a {@code RUNNING} saga is suspended
+     * by a status-only update and an {@code INTENT_UNAVAILABLE} case is opened for an operator.
+     */
+    public void failClosed(OrderRow order, String detail) {
+        Optional<UUID> sagaId = repository.rawNonFinalSaga(order.id());
+        sagaId.ifPresent(repository::suspendRaw);
+        if (repository.unresolvedCase(order.id()).isEmpty()) {
+            insertCase(order, sagaId.orElse(null), "INTENT_UNAVAILABLE", "AWAITING_OPERATOR",
+                    json.writeValueAsString(Map.of("detail", detail)), null);
+        }
+        meters.counter("order_saga_fail_closed").increment();
     }
 
     private static StepStatus outcomeStatus(MessageEnvelope<?> envelope) {
@@ -425,19 +575,83 @@ public class SagaEngine {
         if (!bothFenced) {
             return;
         }
-        SagaRow saga = reload(ctx.saga());
+        afterFences(ctx.order(), reload(ctx.saga()), ctx.causationId());
+    }
+
+    /**
+     * Both fences of the saga's generation are acknowledged (by reply, or proven by reconciliation):
+     * the placement continues to its first business step; a successor derives its steps (§6.2.5).
+     */
+    public void afterFences(OrderRow order, SagaRow saga, UUID causationId) {
+        Map<Step, StepRow> steps = stepsOf(saga.id());
         if (saga.type() == SagaType.PLACEMENT) {
             // Handoffs wait until generation 1 is accepted by both participants (ADR-0007 §3).
             Optional<Trigger> requested = repository.handoffRequest(saga.id());
             if (requested.isPresent()) {
-                handoff(ctx.order(), saga, requested.get(), ctx.causationId());
+                handoff(order, saga, requested.get(), causationId);
             } else if (repository.deadlinePassed(saga.windowDeadlineAt())) {
-                handoff(ctx.order(), saga, Trigger.PRE_COMMIT_DEADLINE, ctx.causationId());
+                handoff(order, saga, Trigger.PRE_COMMIT_DEADLINE, causationId);
             } else {
-                arm(ctx.order(), saga, Step.RESERVE_INVENTORY, ctx.causationId());
+                arm(order, saga, Step.RESERVE_INVENTORY, causationId);
             }
+        } else if (saga.type() == SagaType.CANCELLATION && saga.trigger() != Trigger.INVARIANT_REPAIR
+                && saga.trigger() != Trigger.OPERATOR_ASSIGNED) {
+            startCompensation(order, saga, steps, causationId);
         } else {
-            startCompensation(ctx.order(), saga, steps, ctx.causationId());
+            deriveFromSnapshots(order, saga, steps, causationId);
+        }
+    }
+
+    /**
+     * Refunds, repairs and operator-assigned successors (§6.8.6, §6.8.8, §6.9): the decision matrix of
+     * the saga's type applied to the two authoritative post-fence snapshots. A participant state that
+     * the matrix cannot reconcile opens a case; nothing is guessed.
+     */
+    private void deriveFromSnapshots(OrderRow order, SagaRow saga, Map<Step, StepRow> fences, UUID causationId) {
+        String payment = snapshotStatus(fences.get(Step.FENCE_PAYMENT), "payment");
+        String reservation = snapshotStatus(fences.get(Step.FENCE_INVENTORY), "reservation");
+        boolean repair = order.status().isTerminal();
+        ReconciliationMatrix.Decision decision = ReconciliationMatrix.fromSnapshots(saga.type(), repair,
+                order.status(), payment, reservation);
+        repository.setStage(saga, saga.type() == SagaType.REFUND ? Step.Stage.REFUND_AND_RESTOCK : Step.Stage.COMPENSATE);
+        SagaRow staged = reload(saga);
+        Step paymentStep = saga.type() == SagaType.REFUND ? Step.REFUND_PAYMENT : Step.VOID_PAYMENT;
+        Step inventoryStep = saga.type() == SagaType.REFUND ? Step.RESTOCK_INVENTORY : Step.RELEASE_INVENTORY;
+        switch (decision.kind()) {
+            case COMPLETE -> {
+                repository.insertStep(saga.id(), paymentStep, StepStatus.NOT_REQUIRED, null, operationKey(saga, paymentStep));
+                repository.insertStep(saga.id(), inventoryStep, StepStatus.NOT_REQUIRED, null,
+                        operationKey(saga, inventoryStep));
+                completeSaga(order, staged, decision.outcome(), causationId);
+            }
+            case RESUME, AWAIT_OPERATOR -> {
+                List<Step> commands = decision.commands();
+                boolean paymentCommand = commands.stream().anyMatch(s -> s.participant() == Step.Participant.PAYMENT);
+                boolean inventoryCommand = commands.stream().anyMatch(s -> s.participant() == Step.Participant.INVENTORY);
+                if (decision.kind() == ReconciliationMatrix.Kind.AWAIT_OPERATOR) {
+                    repository.insertObservedStep(saga.id(), Step.REFUND_PAYMENT, StepStatus.FAILED,
+                            UuidV7.generate(clock).toString(), "OBSERVED:REFUND_FAILED");
+                } else if (!paymentCommand) {
+                    repository.insertStep(saga.id(), paymentStep, StepStatus.NOT_REQUIRED, null,
+                            operationKey(saga, paymentStep));
+                }
+                if (!inventoryCommand) {
+                    repository.insertStep(saga.id(), inventoryStep, StepStatus.NOT_REQUIRED, null,
+                            operationKey(saga, inventoryStep));
+                }
+                for (Step command : commands) {
+                    repository.insertStep(saga.id(), command, StepStatus.PENDING, null, command == Step.REFUND_PAYMENT
+                            ? UuidV7.generate(clock).toString() : operationKey(saga, command));
+                    issue(order, staged, command, causationId);
+                }
+                if (decision.kind() == ReconciliationMatrix.Kind.AWAIT_OPERATOR) {
+                    openCase(order, reload(staged), "REFUND_FAILED", "AWAITING_OPERATOR",
+                            json.writeValueAsString(Map.of("cell", decision.cell())), causationId);
+                }
+            }
+            default -> openCase(order, staged, "INTENT_CONFLICT", "AWAITING_OPERATOR",
+                    json.writeValueAsString(Map.of("cell", decision.cell(), "payment", String.valueOf(payment),
+                            "reservation", String.valueOf(reservation))), causationId);
         }
     }
 
@@ -467,16 +681,35 @@ public class SagaEngine {
 
     private void compensated(Context ctx) {
         succeed(ctx);
-        Map<Step, StepRow> steps = stepsOf(ctx.saga().id());
+        completeIfDone(ctx.order(), reload(ctx.saga()), ctx.causationId());
+    }
+
+    /**
+     * Completion rules K2 and K3 (§6.8.4), applied in the transaction that records the deciding reply:
+     * every compensation step {@code SUCCEEDED} or {@code NOT_REQUIRED} (a void rejected because funds
+     * were captured counts once the refund succeeded; a step reconciliation superseded counts as done).
+     */
+    public boolean completeIfDone(OrderRow order, SagaRow saga, UUID causationId) {
+        if (saga.status() != SagaStatus.RUNNING || saga.type() == SagaType.PLACEMENT) {
+            return false;
+        }
+        Map<Step, StepRow> steps = stepsOf(saga.id());
         boolean refunded = steps.containsKey(Step.REFUND_PAYMENT)
                 && steps.get(Step.REFUND_PAYMENT).status() == StepStatus.SUCCEEDED;
-        boolean done = steps.values().stream().filter(s -> s.step().isCompensation()).allMatch(s ->
-                s.status() == StepStatus.SUCCEEDED || s.status() == StepStatus.NOT_REQUIRED
-                        || (s.step() == Step.VOID_PAYMENT && s.status() == StepStatus.FAILED && refunded));
+        List<StepRow> business = steps.values().stream().filter(s -> s.step().isCompensation()).toList();
+        boolean done = !business.isEmpty() && business.stream().allMatch(s -> s.status() == StepStatus.SUCCEEDED
+                || s.status() == StepStatus.NOT_REQUIRED || superseded(s)
+                || (s.step() == Step.VOID_PAYMENT && s.status() == StepStatus.FAILED && refunded));
         if (done) {
-            complete(ctx, OrderStatus.CANCELLED, "CANCELLED", OrderEvents.ORDER_CANCELLED,
-                    ctx.saga().trigger().name());
+            completeSaga(order, saga, saga.type() == SagaType.REFUND ? OrderStatus.REFUNDED : OrderStatus.CANCELLED,
+                    causationId);
         }
+        return done;
+    }
+
+    private static boolean superseded(StepRow step) {
+        return step.status() == StepStatus.FAILED && step.outcome() != null
+                && step.outcome().startsWith(SagaRepository.SUPERSEDED);
     }
 
     /** Moves the order within the placement and arms the next forward step. */
@@ -486,13 +719,13 @@ public class SagaEngine {
         arm(reload(ctx.order()), reload(ctx.saga()), next, ctx.causationId());
     }
 
-    private void arm(OrderRow order, SagaRow saga, Step step, UUID causationId) {
+    public void arm(OrderRow order, SagaRow saga, Step step, UUID causationId) {
         repository.setStage(saga, step.stage());
         repository.insertStep(saga.id(), step, StepStatus.PENDING, timings.maxStepAttempts(), operationKey(saga, step));
         issue(order, reload(saga), step, causationId);
     }
 
-    private void startFences(OrderRow order, SagaRow saga, UUID causationId) {
+    public void startFences(OrderRow order, SagaRow saga, UUID causationId) {
         for (Step.Participant participant : Step.Participant.values()) {
             Step fence = Step.fence(participant);
             repository.insertStep(saga.id(), fence, StepStatus.PENDING, timings.maxStepAttempts(),
@@ -507,7 +740,7 @@ public class SagaEngine {
     }
 
     /** Writes the step's command to the outbox and marks it issued with a database-time deadline. */
-    private void issue(OrderRow order, SagaRow saga, Step step, UUID causationId) {
+    public void issue(OrderRow order, SagaRow saga, Step step, UUID causationId) {
         StepRow row = repository.step(saga.id(), step).orElseThrow();
         UUID commandId = append(order, saga, step, row.operationKey(), causationId);
         Duration deadline = step.isCompensation()
@@ -566,18 +799,44 @@ public class SagaEngine {
                 ctx.envelope().messageType(), json.writeValueAsString(ctx.envelope().payload()));
     }
 
-    /** {@code RUNNING → COMPLETED} with the order's final state and its outcome event. */
     private void complete(Context ctx, OrderStatus finalState, String outcome,
                           com.dcp.events.MessageContract<OrderOutcome> event, String reason) {
-        SagaRow saga = reload(ctx.saga());
-        OrderStatus status = ctx.order().status().transitionTo(finalState, saga.type());
-        repository.setOrderStatus(ctx.order().id(), ctx.order().status(), status);
-        repository.setSagaStatus(saga, SagaStatus.COMPLETED, outcome, Step.Stage.DONE);
-        OrderRow order = reload(ctx.order());
-        outbox.append(event, OrderEvents.AGGREGATE_TYPE, order.id().toString(), new OrderOutcome(order.id(),
-                order.customerId(), order.status().name(), order.totalAmount(), order.currency(), reason,
-                order.sagaGeneration()), order.id(), ctx.causationId());
-        meters.counter("order_saga_completed", "type", saga.type().name(), "outcome", outcome).increment();
+        completeSaga(reload(ctx.order()), reload(ctx.saga()), finalState, reason, ctx.causationId());
+    }
+
+    public void completeSaga(OrderRow order, SagaRow saga, OrderStatus finalState, UUID causationId) {
+        completeSaga(order, saga, finalState, saga.trigger().name(), causationId);
+    }
+
+    /**
+     * {@code RUNNING/SUSPENDED → COMPLETED} with the order's final state (a transition only the owning
+     * saga can make) and its outcome event. A repair leaves the already-final order unchanged and
+     * emits no event (K2, K3).
+     */
+    private void completeSaga(OrderRow order, SagaRow saga, OrderStatus finalState, String reason, UUID causationId) {
+        boolean repair = order.status() == finalState;
+        if (!repair) {
+            OrderStatus status = order.status().transitionTo(finalState, saga.type());
+            repository.setOrderStatus(order.id(), order.status(), status);
+        }
+        repository.setSagaStatus(saga, SagaStatus.COMPLETED, finalState.name(), Step.Stage.DONE);
+        if (!repair) {
+            OrderRow done = reload(order);
+            outbox.append(outcomeEvent(finalState), OrderEvents.AGGREGATE_TYPE, done.id().toString(),
+                    new OrderOutcome(done.id(), done.customerId(), done.status().name(), done.totalAmount(),
+                            done.currency(), reason, done.sagaGeneration()), done.id(), causationId);
+        }
+        meters.counter("order_saga_completed", "type", saga.type().name(), "outcome", finalState.name()).increment();
+    }
+
+    private static com.dcp.events.MessageContract<OrderOutcome> outcomeEvent(OrderStatus finalState) {
+        return switch (finalState) {
+            case CONFIRMED -> OrderEvents.ORDER_CONFIRMED;
+            case REJECTED -> OrderEvents.ORDER_REJECTED;
+            case CANCELLED -> OrderEvents.ORDER_CANCELLED;
+            case REFUNDED -> OrderEvents.ORDER_REFUNDED;
+            default -> throw new IllegalArgumentException(finalState + " is not a final outcome");
+        };
     }
 
     private void conflict(Context ctx, String what) {
@@ -591,20 +850,36 @@ public class SagaEngine {
      * Case opening (§6.2.4, §6.8.1): saga {@code SUSPENDED}, case inserted, operator event emitted;
      * the order keeps its state. At most one unresolved case per order (I8).
      */
-    void openCase(OrderRow order, SagaRow saga, String reason, String status, String observationJson,
-                  UUID causationId) {
+    public void openCase(OrderRow order, SagaRow saga, String reason, String status, String observationJson,
+                         UUID causationId) {
         if (repository.unresolvedCase(order.id()).isPresent()) {
             return;
         }
-        repository.setSagaStatus(saga, SagaStatus.SUSPENDED, null, saga.currentStep());
+        if (saga.status() == SagaStatus.RUNNING) {
+            repository.setSagaStatus(saga, SagaStatus.SUSPENDED, null, saga.currentStep());
+        }
+        insertCase(order, saga.id(), reason, status, observationJson, causationId);
+    }
+
+    /**
+     * Inserts a case with its audit event and operator notification. F30 loop protection: an order
+     * that already opened {@code max-cases-per-order} cases within 24 h goes to an operator.
+     */
+    public UUID insertCase(OrderRow order, UUID sagaId, String reason, String status, String observationJson,
+                           UUID causationId) {
+        if ("OPEN".equals(status) && repository.casesOpenedWithin24h(order.id()) >= budget.maxCasesPerOrder()) {
+            reason = "AUTO_RESOLUTION_EXHAUSTED";
+            status = "AWAITING_OPERATOR";
+        }
         UUID caseId = UuidV7.generate(clock);
-        repository.insertCase(caseId, order.id(), saga.id(), reason, status, observationJson);
+        repository.insertCase(caseId, order.id(), sagaId, reason, status, observationJson);
         repository.insertCaseEvent(UuidV7.generate(clock), caseId, "OPENED", ACTOR,
-                json.writeValueAsString(Map.of("reason", reason, "status", status, "step", saga.currentStep().name())));
+                json.writeValueAsString(Map.of("reason", reason, "status", status)));
         outbox.append(OrderEvents.ORDER_RECONCILIATION_REQUIRED, OrderEvents.AGGREGATE_TYPE, order.id().toString(),
-                new ReconciliationRequired(order.id(), caseId, saga.id(), reason, status, order.status().name()),
+                new ReconciliationRequired(order.id(), caseId, sagaId, reason, status, order.status().name()),
                 order.id(), causationId);
         meters.counter("order_saga_cases_opened", "reason", reason).increment();
+        return caseId;
     }
 
     private String observation(Context ctx) {
@@ -619,7 +894,7 @@ public class SagaEngine {
         meters.counter("order_saga_observations", "disposition", disposition).increment();
     }
 
-    private Map<Step, StepRow> stepsOf(UUID sagaId) {
+    public Map<Step, StepRow> stepsOf(UUID sagaId) {
         Map<Step, StepRow> steps = new EnumMap<>(Step.class);
         if (sagaId != null) {
             for (StepRow row : repository.steps(sagaId)) {
@@ -637,7 +912,7 @@ public class SagaEngine {
         return status.isString() ? status.asString() : null;
     }
 
-    private static String operationKey(SagaRow saga, Step step) {
+    public static String operationKey(SagaRow saga, Step step) {
         return saga.id() + ":" + step.name();
     }
 

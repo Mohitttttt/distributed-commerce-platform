@@ -129,6 +129,38 @@ public class OrderService {
         });
     }
 
+    // ---- admin refund (§4.5, §5.2.2, F32) -----------------------------------------------------
+
+    /**
+     * {@code POST /api/v1/admin/orders/{id}/refund}: refund succession for a {@code CONFIRMED} order
+     * with no active saga. The same key replays the stored response; a different key while a refund
+     * is active (or the order is not {@code CONFIRMED}) is 409. The key is claimed in the succession
+     * transaction, so concurrent requests produce exactly one {@code REFUND} saga.
+     */
+    public StoredResponse refund(UUID orderId, UUID adminId, String idempotencyKey) {
+        UUID key = parseKey(idempotencyKey);
+        String userId = adminId.toString();
+        String hash = sha256("refund:" + orderId);
+        Optional<StoredResponse> stored = lookup(userId, key, hash);
+        if (stored.isPresent()) {
+            return stored.get();
+        }
+        return transactions.execute(status -> {
+            StoredResponse previous = claim(userId, key, hash);
+            if (previous != null) {
+                return previous;
+            }
+            OrderRow order = repository.lockOrder(orderId).orElseThrow(OrderService::notFound);
+            boolean started = engine.startRefund(order, "admin:" + adminId).isPresent();
+            int code = started ? 202 : 409;
+            String body = json.writeValueAsString(view(orderId));
+            jdbc.update("UPDATE idempotency_record SET status = 'COMPLETED', response_code = ?, response_body = ? "
+                    + "WHERE user_id = ? AND key = ?", code, body, userId, key);
+            meters.counter("order_refund_requests", "outcome", started ? "started" : "conflict").increment();
+            return new StoredResponse(code, body, orderId, false);
+        });
+    }
+
     private List<LineRow> lines(CreateOrderRequest request, CatalogClient.BatchResponse snapshot) {
         Map<UUID, ProductSnapshot> products = snapshot.products() == null ? Map.of() : snapshot.products().stream()
                 .collect(Collectors.toMap(ProductSnapshot::id, Function.identity(), (a, b) -> a));
@@ -307,9 +339,13 @@ public class OrderService {
         for (LineRequest line : request.lines()) {
             canonical.append(line.productId()).append(':').append(line.quantity()).append('\n');
         }
+        return sha256(canonical.toString());
+    }
+
+    private static String sha256(String canonical) {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
-                    .digest(canonical.toString().getBytes(StandardCharsets.UTF_8)));
+                    .digest(canonical.getBytes(StandardCharsets.UTF_8)));
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException(e);
         }

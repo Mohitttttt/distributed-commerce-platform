@@ -39,6 +39,10 @@ class ClientCredentialsIT extends IdentityIntegrationTest {
         Http.Response response = http.tokenRequest("order-service", ORDER_CLIENT_SECRET,
                 "grant_type=client_credentials&audience=catalog-service").assertStatus(200);
         assertThat(response.text("scope")).isEqualTo("catalog.products.read");
+        // Reconciliation's payment status query (§6.8): only Payment's own scope for that audience.
+        Http.Response payment = http.tokenRequest("order-service", ORDER_CLIENT_SECRET,
+                "grant_type=client_credentials&audience=payment-service").assertStatus(200);
+        assertThat(payment.text("scope")).isEqualTo("payment.payments.read");
     }
 
     @Test
@@ -51,7 +55,7 @@ class ClientCredentialsIT extends IdentityIntegrationTest {
     @Test
     void requestsOutsideTheClientsRegistrationAreRefused() {
         assertError(http.tokenRequest("order-service", ORDER_CLIENT_SECRET,
-                "grant_type=client_credentials&audience=payment-service"), "invalid_target");
+                "grant_type=client_credentials&audience=notification-service"), "invalid_target");
         assertError(http.tokenRequest("order-service", ORDER_CLIENT_SECRET,
                 "grant_type=client_credentials&audience=catalog-service&scope=catalog.products.write"),
                 "invalid_scope");
@@ -63,7 +67,7 @@ class ClientCredentialsIT extends IdentityIntegrationTest {
         assertError(http.tokenRequest("order-service", ORDER_CLIENT_SECRET, "grant_type=client_credentials"),
                 "invalid_request");
         assertError(http.tokenRequest("order-service", ORDER_CLIENT_SECRET,
-                "grant_type=client_credentials&audience=catalog-service&audience=payment-service"),
+                "grant_type=client_credentials&audience=catalog-service&audience=inventory-service"),
                 "invalid_request");
     }
 

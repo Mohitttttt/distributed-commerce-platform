@@ -4,7 +4,7 @@ A Java 21 / Spring Boot microservices platform for placing, cancelling and refun
 **orchestrated sagas**, a **transactional outbox**, and **RabbitMQ quorum queues** with
 broker-managed retry, designed to run entirely on one **8 GB laptop** (Docker capped at 4 GB).
 
-> **Status: Phases 0–4 complete.** Phase 0: infrastructure, messaging topology and broker
+> **Status: Phases 0–5 complete.** Phase 0: infrastructure, messaging topology and broker
 > security, verified. Phase 1: the Identity service, the API gateway and service-to-service
 > security. Phase 2: the Catalog service with a Valkey cache and the shared transactional
 > outbox relay, publishing product events to RabbitMQ under its own broker identity. Phase 3: the
@@ -14,8 +14,11 @@ broker-managed retry, designed to run entirely on one **8 GB laptop** (Docker ca
 > Order service and its saga orchestrator: idempotent order placement, a placement saga that
 > fences both participants before any business command, atomic handoff to cancellation with
 > compensation derived from fence snapshots, database-time deadlines and reconciliation cases.
-> Every phase is tested against real PostgreSQL, Valkey and RabbitMQ. Payment does not exist yet
-> (Phase 5; Order's tests play it as a double), and Notification is a skeleton;
+> Phase 5: the Payment service (simulated authorize, capture, void and asynchronous refunds, all
+> generation-fenced with receipts) and reconciliation. Reconciliation recovers lost replies from
+> exact receipts, applies every cell of the decision matrices, and provides idempotent operator
+> actions, admin refunds, an invariant sweep and a fence-only `CLOSE`. Every phase is tested
+> against real PostgreSQL, Valkey and RabbitMQ. Notification is still a skeleton (Phase 6);
 > [`PROJECT_SPEC.md`](PROJECT_SPEC.md) §16 lists the remaining phases.
 
 ## Architecture
@@ -105,8 +108,17 @@ in that run: Windows had trimmed the idle processes to a few MiB, so no figure i
 Phase 4 integration tests (Order with the provisioned broker, including 30 orders each raced by
 three handoff triggers and 8 concurrent requests sharing one idempotency key) peaked at
 PostgreSQL **73 MiB** of 384 MiB and RabbitMQ **167 MiB** of 512 MiB (sampled every ~2 s across
-the whole order-service run). No packaged smoke run of Order yet: Payment, which it needs to
-complete an order end to end, arrives in Phase 5.
+the whole order-service run).
+
+Phase 5 integration tests peaked at:
+- **payment-service** (including the randomized stale-command interleavings): PostgreSQL **65 MiB**
+  of 384 MiB and RabbitMQ **182 MiB** of 512 MiB;
+- **order-service** (including the 18 reconciliation scenarios): PostgreSQL **74 MiB** and RabbitMQ
+  **190 MiB**.
+
+Since Phase 5, every forked test JVM is limited to `-Xmx640m` (serial GC, capped metaspace) and
+Maven to `-Xmx384m` (ADR-0008 §5). Before that limit, an unbounded fork defaulted to a quarter of
+host RAM and exhausted native memory on the 8 GB laptop.
 
 ### Broker behaviour verified on RabbitMQ 4.4.1 (ADR-0003 gates)
 
@@ -170,9 +182,21 @@ Event contracts are listed in [`docs/events.md`](docs/events.md).
 | Messaging | Commands to `inventory.*` and `payment.*`, events `order.confirmed / rejected / cancelled / refunded / reconciliation-required`, all through the outbox. Inventory and Payment both send `OrderFenced`; the consumer selects the handler by routing key ([ADR-0007](docs/adr/0007-order-saga-orchestration-handoff-and-deadlines.md)) | `OrderMessagingIT`: participant doubles under their own broker identities drive an order to `CONFIRMED`, and `OrderConfirmed` reaches `notification.events.q`; `InboxHandlersTest` |
 
 The state machines (§5.2, §6.2.4, §6.2.5) and the handoff-trigger table are tested exhaustively:
-every (from, to, actor) combination is either the specified transition or refused. Status
-queries, the reconciliation job, admin refunds and operator endpoints arrive with Payment in
-Phase 5 (ADR-0007 lists the deviations).
+every (from, to, actor) combination is either the specified transition or refused (ADR-0007 lists
+the deviations).
+
+## Payment and reconciliation (Phase 5)
+
+| Concern | Implementation | Verified by |
+|---|---|---|
+| Payment lifecycle | One payment per order: authorize (with a 7-day window and expiry sweep), capture, void (leaves a tombstone if the order is unknown, so a late authorize is declined), refund. Refunds are asynchronous; each `refundAttemptId` is one durable attempt; a pending refund is resumed, never duplicated. Deterministic simulation rules decline or fail specific amounts | `PaymentCommandsIT`, `PaymentRulesTest`, `FailureInjectorTest` |
+| Fencing at Payment (R2) | Commands are checked against the order's accepted generation before any lookup. A stale command gets `StaleSagaCommandRejected` and changes nothing. Every effect writes an operation receipt. A pending refund whose order is fenced past it is held until the successor's `RefundPayment` adopts it, never settled for the old generation | `PaymentCommandsIT` (a capture racing the successor fence; refund completion against the fence in both lock orders); `StaleCommandInterleavingIT`: seeded-random interleavings of fences and current or superseded commands |
+| Lost replies (F9, F11) | Reconciliation queries both participants through `/internal/*` with service tokens, outside any transaction. A step's outcome is accepted only from an exact receipt (generation, saga, step, operation key, command type, definitive outcome, consistent state), recorded with `outcome_source = RECONCILIATION`. A commit with no receipt is re-issued, never compensated | `ReconciliationIT` (L14, L17, L20, L21, foreign receipt) |
+| Decision matrices (R5) | C0–C4 pre-checks, then every L1–L23, X1–X18 and Y1–Y10 cell, as a pure function. Only L20 can produce `CONFIRMED`; "resume" only moves forward; conflicts issue nothing | `ReconciliationMatrixTest` (every cell); `ReconciliationPropertiesTest` (over 3.8 million enumerated cases plus seeded-random sampling, ADR-0008) |
+| Claims and budget (F25, F26, F30) | Conditional claim with a lease. The apply transaction re-checks order, saga and case versions. Unreachable participants trigger doubling backoff (1 m → 30 m); after 5 attempts the case moves to an operator. At most 3 cases per order per 24 h | `ReconciliationIT` |
+| Operator actions | `RETRY`, `RETRY_REFUND` (new attempt id), `HANDOFF_TO_CANCELLATION`, `QUARANTINE_SAGA`, `ASSIGN_INTENT`, `CLOSE`. Each needs the ADMIN role, an `Idempotency-Key` and a note; the response is stored per (actor, key) and replayed | `ReconciliationIT` (F15, 403/400 paths) |
+| Admin refund (F32, K3) | `POST /api/v1/admin/orders/{id}/refund` starts exactly one `REFUND` saga for a `CONFIRMED` order. It fences both participants, then refunds and restocks to `REFUNDED` | `ReconciliationIT` |
+| Invariant sweep and `CLOSE` (R12, F38, F39) | Final orders are checked against I1–I4. A violating `CANCELLED`/`REFUNDED` order gets a repair saga, and its state never changes. A violating `CONFIRMED`/`REJECTED` order goes to an operator. `CLOSE` fences both participants with the case as control operation, re-issues lost fences, and resolves only after fresh queries prove the invariant | `ReconciliationIT`, `ReconciliationRulesTest` |
 
 ## Quick start (Windows + Docker Desktop/WSL2, Linux, macOS)
 
@@ -194,7 +218,8 @@ infra/docker/rabbitmq/provision.sh  # idempotent: topology, policies, per-servic
 ./mvnw -pl services/catalog-service -am verify                         # Phase 2 (includes broker gates, ~15 min)
 ./mvnw -pl platform/common-messaging verify                            # outbox relay, consumer + broker gates, ~12 min
 ./mvnw -pl services/inventory-service -am verify                       # Phase 3 (R1, fence and sweeper races)
-./mvnw -pl services/order-service -am verify                           # Phase 4 (saga, handoff races, R3)
+./mvnw -pl services/order-service -am verify                           # Phases 4-5 (saga, handoff races, reconciliation)
+./mvnw -pl services/payment-service -am verify                         # Phase 5 (payment lifecycle, stale-command properties)
 
 # 5. Run Identity and the gateway locally against the Compose infrastructure
 infra/scripts/generate-jwt-keys.sh ../dcp-keys   # prints JWT_SIGNING_KEY_PATH/ID for the .env

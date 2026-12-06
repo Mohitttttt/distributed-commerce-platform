@@ -70,9 +70,16 @@ dcp:
     max-clock-skew: 2s
   payment:
     authorization-ttl: 7d
+  # Reconciliation budget (§6.7, F30): automatic attempts per case, doubling backoff, and cases one
+  # order may open within 24 h before the next goes straight to an operator.
   reconciliation:
     claim-ttl: 2m
     status-query-timeout: 5s
+    max-auto-attempts: 5
+    backoff:
+      initial: 1m
+      max: 30m
+    max-cases-per-order: 3
   order:
     idempotency-ttl: 24h
     catalog:
@@ -83,6 +90,20 @@ dcp:
       enabled: true
       interval: 1s
       batch-size: 100
+    # Where reconciliation queries participant state (internal endpoints, never via the gateway),
+    # how often the case job runs, and the invariant sweep over final orders (§6.8.2, §6.8.6).
+    reconciliation:
+      inventory-url: ${INVENTORY_SERVICE_URL:http://inventory-service:8083}
+      payment-url: ${PAYMENT_SERVICE_URL:http://payment-service:8085}
+      job:
+        enabled: true
+        interval: 5s
+        batch-size: 50
+      sweep:
+        enabled: true
+        interval: 1m
+        recheck-after: 1h
+        batch-size: 50
     service-client:
       token-uri: ${IDENTITY_TOKEN_URI:http://identity-service:8081/oauth2/token}
       client-id: order-service

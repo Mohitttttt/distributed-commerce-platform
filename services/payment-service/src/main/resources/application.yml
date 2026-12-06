@@ -1,0 +1,102 @@
+# Payment service (PROJECT_SPEC.md §4.6). Secrets have no defaults: startup fails if they are
+# missing. Values come from infra/docker/.env (see .env.example).
+server:
+  port: 8085
+  shutdown: graceful
+  max-http-request-header-size: 16KB
+  tomcat:
+    max-swallow-size: 1MB
+
+spring:
+  application:
+    name: payment-service
+  threads:
+    virtual:
+      enabled: false
+  datasource:
+    url: ${PAYMENT_DB_URL:jdbc:postgresql://localhost:5432/payment_db}
+    username: ${PAYMENT_DB_USER}
+    password: ${PAYMENT_DB_PASSWORD}
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+  flyway:
+    enabled: true
+  rabbitmq:
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    virtual-host: dcp
+    # The service's own broker identity: reads payment.commands.q, writes only order.payment-*
+    # replies to commerce.replies (§7.1, §9.2).
+    username: ${PAYMENT_RABBITMQ_USER:payment-service}
+    password: ${PAYMENT_RABBITMQ_PASSWORD}
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    # Topology is declared centrally by the administrator (§7.5); never declare anything.
+    dynamic: false
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
+
+dcp:
+  security:
+    issuer: ${IDENTITY_ISSUER:http://identity-service:8081}
+    jwk-set-uri: ${IDENTITY_JWKS_URI:http://identity-service:8081/.well-known/jwks.json}
+    service-name: payment-service
+    user-audience: dcp-api
+  outbox:
+    producer: payment-service
+  inbox:
+    consumer: payment-service
+    queues:
+      - payment.commands.q
+    concurrency: 2
+    prefetch: 10
+  payment:
+    # An authorization not captured within this window becomes EXPIRED (§4.6). Order's startup
+    # check requires its own dcp.payment.authorization-ttl to outlive the commit lease and the
+    # outcome-resolution window; keep the two equal.
+    authorization-ttl: 7d
+    receipt-history: 50
+    simulation:
+      limit: 10000.00
+      decline-amounts: [666.66]
+      capture-fail-amounts: [777.77]
+      refund-fail-amounts: [888.88]
+      latency: 0ms
+      refund-delay: 2s
+      transient-failure-rate: 0.0
+      seed: 42
+    scheduler:
+      enabled: true
+      interval: 1s
+      batch-size: 100
+
+management:
+  endpoints:
+    access:
+      default: none
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      access: read-only
+      probes:
+        enabled: true
+    info:
+      access: read-only
+    prometheus:
+      access: read-only
+  metrics:
+    tags:
+      service: payment-service
+
+springdoc:
+  paths-to-match: /api/**
+  api-docs:
+    path: /v3/api-docs
+
+logging:
+  level:
+    root: INFO

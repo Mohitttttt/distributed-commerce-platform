@@ -14,6 +14,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import org.springframework.dao.IncorrectResultSizeDataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -239,6 +240,113 @@ public class SagaRepository {
                 step.name());
     }
 
+    /**
+     * A step outcome reconstructed by reconciliation from an exact receipt (§6.8.3.1) or proven by a
+     * post-fence snapshot; records its source and the receipt identity.
+     */
+    public void completeStepReconciled(UUID sagaId, Step step, StepStatus status, String outcome, UUID receiptId,
+                                       Long receiptVersion, String replyPayload) {
+        requireOne(jdbc.update("UPDATE saga_step SET status = ?, outcome = ?, outcome_source = 'RECONCILIATION', "
+                + "receipt_id = ?, receipt_version = ?, reply_payload = ?::jsonb, completed_at = now() "
+                + "WHERE saga_id = ? AND step = ? AND status IN ('PENDING', 'IN_FLIGHT')", status.name(), outcome,
+                receiptId, receiptVersion, replyPayload, sagaId, step.name()), "step " + sagaId + "/" + step);
+    }
+
+    /**
+     * Closes an open step whose result no longer matters because the participant state already
+     * decides the cell (§6.8.4). Never a success: recorded {@code FAILED} with {@code SUPERSEDED:cell}.
+     */
+    public int supersedeStep(UUID sagaId, Step step, String cell) {
+        return jdbc.update("UPDATE saga_step SET status = 'FAILED', outcome = ?, outcome_source = 'RECONCILIATION', "
+                + "completed_at = now() WHERE saga_id = ? AND step = ? AND status IN ('PENDING', 'IN_FLIGHT')",
+                SUPERSEDED + cell, sagaId, step.name());
+    }
+
+    public static final String SUPERSEDED = "SUPERSEDED:";
+
+    /** A step seeded from a post-fence snapshot (§6.8.8 step 5), e.g. a refund the participant reports failed. */
+    public void insertObservedStep(UUID sagaId, Step step, StepStatus status, String operationKey, String outcome) {
+        jdbc.update("INSERT INTO saga_step (saga_id, step, stage, status, operation_key, outcome, outcome_source, "
+                + "completed_at) VALUES (?, ?, ?, ?, ?, ?, 'OBSERVED', now())", sagaId, step.name(),
+                step.stage().name(), status.name(), operationKey, outcome);
+    }
+
+    /** RETRY_REFUND (§6.8.5): a failed refund step re-armed with a fresh refundAttemptId. */
+    public void rearmRefund(UUID sagaId, String attemptId) {
+        requireOne(jdbc.update("UPDATE saga_step SET status = 'PENDING', operation_key = ?, outcome = NULL, "
+                + "reply_payload = NULL, completed_at = NULL, step_deadline_at = NULL, outcome_source = 'REPLY' "
+                + "WHERE saga_id = ? AND step = 'REFUND_PAYMENT' AND status = 'FAILED'", attemptId, sagaId),
+                "refund step " + sagaId);
+    }
+
+    /** Every saga of the order, oldest first. Throws when a row cannot be interpreted (F34). */
+    public List<SagaRow> sagasOf(UUID orderId) {
+        return jdbc.query("SELECT * FROM saga_instance WHERE order_id = ? ORDER BY saga_generation", SAGA, orderId);
+    }
+
+    /**
+     * §6.8.8 rule 3, creation guard: read as text, every saga of the order must be final. A status
+     * this version cannot interpret counts as active.
+     */
+    public void requireNoActiveSaga(UUID orderId) {
+        List<String> statuses = jdbc.queryForList("SELECT status FROM saga_instance WHERE order_id = ?", String.class,
+                orderId);
+        if (!statuses.stream().allMatch(FINAL_RAW::contains)) {
+            throw new IllegalStateException("Order " + orderId + " has an active or unreadable saga: " + statuses);
+        }
+    }
+
+    private static final Set<String> FINAL_RAW = Set.of("COMPLETED", "HANDED_OFF", "QUARANTINED");
+
+    /** The id of the order's non-final saga read without interpreting the row, if any (F34). */
+    public Optional<UUID> rawNonFinalSaga(UUID orderId) {
+        return jdbc.queryForList("SELECT id FROM saga_instance WHERE order_id = ? AND status NOT IN ('COMPLETED', "
+                + "'HANDED_OFF', 'QUARANTINED') ORDER BY saga_generation DESC LIMIT 1", UUID.class, orderId).stream()
+                .findFirst();
+    }
+
+    /** §6.8.8 rule 2: a status-only update that does not load the domain model. */
+    public int suspendRaw(UUID sagaId) {
+        return jdbc.update("UPDATE saga_instance SET status = 'SUSPENDED', version = version + 1 WHERE id = ? "
+                + "AND status = 'RUNNING'", sagaId);
+    }
+
+    /** Steps any saga of this order has issued at least once (§6.8.4 C4). */
+    public Set<Step> everIssued(UUID orderId) {
+        return jdbc.queryForList("SELECT DISTINCT st.step FROM saga_step st JOIN saga_instance s ON s.id = st.saga_id "
+                + "WHERE s.order_id = ? AND st.attempts > 0", String.class, orderId).stream().map(Step::valueOf)
+                .collect(java.util.stream.Collectors.toCollection(() -> java.util.EnumSet.noneOf(Step.class)));
+    }
+
+    /** A resumed compensation gets a fresh retry window (§6.2.4 "re-armed with new deadlines"). */
+    public void resetWindow(SagaRow saga, Duration window) {
+        requireOne(jdbc.update("UPDATE saga_instance SET window_deadline_at = now() + ?::interval, version = version + 1 "
+                + "WHERE id = ? AND version = ?", interval(window), saga.id(), saga.version()), "saga " + saga.id());
+    }
+
+    /** §6.8.8 step 2 and 3: snapshot the raw rows, then a version-checked status-only quarantine. */
+    public void quarantine(UUID sagaId, UUID caseId, long snapshotVersion, String actor, String note) {
+        int copied = jdbc.update("INSERT INTO saga_quarantine (saga_id, order_id, case_id, raw_saga, raw_steps, "
+                + "snapshot_version, quarantined_by, note) SELECT s.id, s.order_id, ?, to_jsonb(s), COALESCE((SELECT "
+                + "jsonb_agg(to_jsonb(st)) FROM saga_step st WHERE st.saga_id = s.id), '[]'::jsonb), s.version, ?, ? "
+                + "FROM saga_instance s WHERE s.id = ? AND s.version = ?", caseId, actor, note, sagaId,
+                snapshotVersion);
+        requireOne(copied, "saga snapshot " + sagaId);
+        requireOne(jdbc.update("UPDATE saga_instance SET status = 'QUARANTINED', ended_at = now(), version = version + 1 "
+                + "WHERE id = ? AND version = ? AND status NOT IN ('COMPLETED', 'HANDED_OFF', 'QUARANTINED')", sagaId,
+                snapshotVersion), "saga " + sagaId);
+    }
+
+    public Optional<Long> rawSagaVersion(UUID sagaId) {
+        return jdbc.queryForList("SELECT version FROM saga_instance WHERE id = ?", Long.class, sagaId).stream()
+                .findFirst();
+    }
+
+    public Optional<String> rawSagaStatus(UUID sagaId) {
+        return jdbc.queryForList("SELECT status FROM saga_instance WHERE id = ?", String.class, sagaId).stream()
+                .findFirst();
+    }
+
     /** In-flight steps of running sagas whose deadline passed in database time. */
     public List<DueStep> dueSteps(int limit) {
         return jdbc.query("SELECT s.order_id, st.saga_id, st.step FROM saga_step st JOIN saga_instance s "
@@ -292,6 +400,25 @@ public class SagaRepository {
         return jdbc.update("UPDATE reconciliation_case SET status = 'RESOLVED', resolution = ?, resolved_by = ?, "
                 + "resolved_at = now(), version = version + 1 WHERE saga_id = ? AND status <> 'RESOLVED'",
                 resolution, actor, sagaId);
+    }
+
+    /** A fence-only CLOSE whose fence was refused: the case needs an operator (F39). */
+    public void markCaseConflict(UUID caseId) {
+        jdbc.update("UPDATE reconciliation_case SET status = 'AWAITING_OPERATOR', reason = 'INTENT_CONFLICT', "
+                + "claimed_by = NULL, claim_expires_at = NULL, version = version + 1 WHERE id = ? "
+                + "AND status <> 'RESOLVED'", caseId);
+    }
+
+    /** F30 loop protection: cases opened for this order in the last 24 hours (database time). */
+    public int casesOpenedWithin24h(UUID orderId) {
+        return jdbc.queryForObject("SELECT count(*) FROM reconciliation_case WHERE order_id = ? "
+                + "AND opened_at > now() - interval '24 hours'", Integer.class, orderId);
+    }
+
+    /** §5.2.2: a quarantined placement's order was closed by a fence-only {@code CLOSE} that proved I1. */
+    public boolean orderClosedWithInvariantProven(UUID orderId) {
+        return jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM reconciliation_case WHERE order_id = ? "
+                + "AND status = 'RESOLVED' AND resolution = 'CLOSE')", Boolean.class, orderId);
     }
 
     public void insertCaseEvent(UUID eventId, UUID caseId, String event, String actor, String detailJson) {

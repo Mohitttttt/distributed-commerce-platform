@@ -69,12 +69,13 @@ dcp:
       password: ${IDENTITY_BOOTSTRAP_ADMIN_PASSWORD:}
     # Registered service identities (§9.2). A scope belongs to the service named by its first
     # segment and may only be issued for that audience. Clients are added in the phase that
-    # introduces the internal endpoint they call (§4.3: Order -> Catalog batch read).
+    # introduces the internal endpoint they call (§4.3: Order -> Catalog batch read; §6.8:
+    # Order reconciliation -> Inventory and Payment status queries).
     service-clients:
       - client-id: order-service
         secret: ${ORDER_SERVICE_CLIENT_SECRET}
-        scopes: catalog.products.read inventory.reservations.read
-        audiences: catalog-service inventory-service
+        scopes: catalog.products.read inventory.reservations.read payment.payments.read
+        audiences: catalog-service inventory-service payment-service
 
 management:
   endpoints:

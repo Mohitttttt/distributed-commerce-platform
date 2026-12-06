@@ -12,7 +12,7 @@ import org.springframework.security.web.SecurityFilterChain;
 
 /**
  * Order endpoint rules (PROJECT_SPEC.md §4.5, §9): the order API needs a user token; ownership is
- * checked in the service (others get 404). Anything else is denied.
+ * checked in the service (others get 404). Admin endpoints need the ADMIN role. Anything else is denied.
  */
 @Configuration(proxyBeanMethods = false)
 public class SecurityConfig {
@@ -32,6 +32,12 @@ public class SecurityConfig {
                         .access(authorization.user())
                         .requestMatchers(HttpMethod.GET, "/api/v1/orders", "/api/v1/orders/*")
                         .access(authorization.user())
+                        // Refund succession and reconciliation operator actions (§4.5, §6.8.5).
+                        .requestMatchers(HttpMethod.POST, "/api/v1/admin/orders/*/refund",
+                                "/api/v1/admin/reconciliation-cases/*/actions")
+                        .access(authorization.userWithRole("ADMIN"))
+                        .requestMatchers(HttpMethod.GET, "/api/v1/admin/reconciliation-cases")
+                        .access(authorization.userWithRole("ADMIN"))
                         .requestMatchers(HttpMethod.GET, "/actuator/health", "/actuator/health/**",
                                 "/actuator/info", "/actuator/prometheus").permitAll()
                         .requestMatchers(HttpMethod.GET, "/v3/api-docs", "/v3/api-docs/**").permitAll()

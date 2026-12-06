@@ -2,6 +2,7 @@ package com.dcp.order.config;
 
 import com.dcp.order.domain.SagaTimings;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 import java.time.Duration;
 import org.springframework.boot.context.properties.ConfigurationProperties;
@@ -33,8 +34,19 @@ public record SagaTimingProperties(@Valid @NotNull Saga saga, @Valid @NotNull Ti
     public record Payment(@DefaultValue("7d") Duration authorizationTtl) {
     }
 
+    /**
+     * @param maxAutoAttempts automatic attempts per case before {@code AUTO_RESOLUTION_EXHAUSTED} (F30)
+     * @param backoff         first and maximum delay between automatic attempts (doubling)
+     * @param maxCasesPerOrder loop protection: cases opened for one order within 24 h (F30)
+     */
     public record Reconciliation(@DefaultValue("2m") Duration claimTtl,
-                                 @DefaultValue("5s") Duration statusQueryTimeout) {
+                                 @DefaultValue("5s") Duration statusQueryTimeout,
+                                 @DefaultValue("5") @Min(1) int maxAutoAttempts,
+                                 @Valid @NotNull @DefaultValue Backoff backoff,
+                                 @DefaultValue("3") @Min(1) int maxCasesPerOrder) {
+    }
+
+    public record Backoff(@DefaultValue("1m") Duration initial, @DefaultValue("30m") Duration max) {
     }
 
     public record Inventory(@Valid @NotNull Reservation reservation) {
