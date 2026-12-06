@@ -4,13 +4,16 @@ A Java 21 / Spring Boot microservices platform for placing, cancelling and refun
 **orchestrated sagas**, a **transactional outbox**, and **RabbitMQ quorum queues** with
 broker-managed retry, designed to run entirely on one **8 GB laptop** (Docker capped at 4 GB).
 
-> **Status: Phases 0–2 complete.** Phase 0: infrastructure, messaging topology and broker
+> **Status: Phases 0–3 complete.** Phase 0: infrastructure, messaging topology and broker
 > security, verified. Phase 1: the Identity service, the API gateway and service-to-service
 > security. Phase 2: the Catalog service with a Valkey cache and the shared transactional
-> outbox relay, publishing product events to RabbitMQ under its own broker identity. Every phase
-> is tested against real PostgreSQL, Valkey and RabbitMQ. Inventory, Order, Payment and
-> Notification are still skeletons; [`PROJECT_SPEC.md`](PROJECT_SPEC.md) §16 lists the remaining
-> phases.
+> outbox relay, publishing product events to RabbitMQ under its own broker identity. Phase 3: the
+> Inventory service, the first saga participant: reservations with leases, per-order generation
+> fencing, operation receipts, a lease sweeper and the shared message consumer, with the
+> no-oversell guarantee (R1) and the fence races tested under real concurrency. Every phase is
+> tested against real PostgreSQL, Valkey and RabbitMQ. Order (the saga orchestrator), Payment and
+> Notification are still skeletons, so no order flows end to end yet;
+> [`PROJECT_SPEC.md`](PROJECT_SPEC.md) §16 lists the remaining phases.
 
 ## Architecture
 
@@ -89,6 +92,13 @@ PostgreSQL **60 MiB**, Valkey **4 MiB** and RabbitMQ **170 MiB** of 512 MiB. In 
 run (Identity, Catalog and the gateway as packaged jars against Compose), peak working sets were
 Catalog **318 MiB** (`-Xmx256m`), Identity **307 MiB** and the gateway **239 MiB**.
 
+Phase 3 integration tests (Inventory with the provisioned broker, including the concurrency suite
+with 16 threads and up to 80 concurrent orders) peaked at PostgreSQL **94 MiB** of 384 MiB and
+RabbitMQ **182 MiB** of 512 MiB. The Phase 3 smoke run used packaged Identity, Catalog, Inventory
+(each `-Xmx256m`) and the gateway (`-Xmx192m`) against Compose, with the infrastructure at
+PostgreSQL 51 MiB, RabbitMQ 92 MiB and Valkey 8 MiB. JVM working sets were not captured reliably
+in that run: Windows had trimmed the idle processes to a few MiB, so no figure is given.
+
 ### Broker behaviour verified on RabbitMQ 4.4.1 (ADR-0003 gates)
 
 | Gate | Verified |
@@ -127,6 +137,17 @@ hand-written mappers) are recorded in [ADR-0004](docs/adr/0004-identity-token-en
 
 Event contracts are listed in [`docs/events.md`](docs/events.md).
 
+## Inventory: the first saga participant (Phase 3)
+
+| Concern | Implementation | Verified by |
+|---|---|---|
+| No oversell (R1) | All lines of an order are reserved in one transaction, or none are. Stock rows are locked in SKU order (`ORDER BY sku FOR UPDATE`), and the `reserved <= on_hand` constraint backs it up in the database. An insufficient line records a `FAILED` reservation with per-line reasons and changes no stock | `InventoryConcurrencyIT`: 80 concurrent orders for 20 units → exactly 20 reserved. 60 three-line orders over 5 SKUs, lines shuffled → no deadlock, `reserved` equals the reserved lines for every SKU |
+| Generation fencing | `FenceOrder` (only order-service may publish `inventory.fence`) advances a per-order generation by exactly one, idempotently per control operation. Every business command locks the same fence row first, so an old-generation command either commits before the fence (the fence snapshot shows it) or is rejected with `StaleSagaCommandRejected` and changes nothing | `InventoryConcurrencyIT`: 40 orders racing a gen-1 reserve against the gen-2 fence. `InventoryCommandsIT`: duplicate, mismatched, skipped and lowered generations. `InventoryMessagingIT`: catalog, inventory and payment users are refused `inventory.fence` by the broker |
+| Commands and receipts | Reserve, commit, release (tombstone for an unknown order), restock. Each writes an immutable receipt holding the reply, stale rejections included. A re-issued command (new `messageId`, same operation identity) re-emits its own reply verbatim; another operation never inherits it. Release of committed stock is refused without a success reply ([ADR-0006](docs/adr/0006-inventory-fencing-receipts-and-consumer-settlement.md)) | `InventoryCommandsIT` (12 tests) |
+| Leases | Leases are compared with PostgreSQL time only. A commit after the lease has passed expires the reservation itself. The sweeper expires due reservations in `SKIP LOCKED` batches and returns stock in global SKU order | `InventoryConcurrencyIT`: sweeper before and after a commit, a reservation locked by a commit is skipped, and 30 expired commits racing 4 sweeps return each reservation exactly once |
+| Consumer (`common-messaging`) | Manual acknowledgement. The `processed_message` dedup row, the effect, the receipt and the reply outbox row commit together. Failures settle with `basic.reject` (requeue for transient, dead-letter for permanent), never `basic.nack`. A type is accepted only on its contract's routing key. A missing queue stops the service from starting | `InboxConsumerIT`: duplicates, broker-delayed retry with rollback, dead-lettering (`x-death` reason `rejected`), wrong routing key, missing queue. `InventoryMessagingIT`: a saga's commands and replies through the broker, `ProductCreated` → stock item |
+| Admin and internal API | `GET /api/v1/inventory/{sku}` and `POST …/adjustments` (ADMIN, `Idempotency-Key`: same key and request replay the stored response; a different request gets 422; a correction can never take reserved stock). `GET /internal/v1/reservations?orderId=` (scope `inventory.reservations.read`) returns generation, reservation and receipts for reconciliation | `InventoryApiIT`; Phase 3 smoke run through the gateway |
+
 ## Quick start (Windows + Docker Desktop/WSL2, Linux, macOS)
 
 Prerequisites: JDK 21, Docker with Compose v2. Git Bash on Windows for the provisioning script.
@@ -145,7 +166,8 @@ infra/docker/rabbitmq/provision.sh  # idempotent: topology, policies, per-servic
 # 4. Integration tests (Testcontainers, needs Docker)
 ./mvnw -pl services/identity-service,services/api-gateway -am verify   # Phase 1, ~2 min
 ./mvnw -pl services/catalog-service -am verify                         # Phase 2 (includes broker gates, ~15 min)
-./mvnw -pl platform/common-messaging verify                            # outbox relay + broker gates, ~10 min
+./mvnw -pl platform/common-messaging verify                            # outbox relay, consumer + broker gates, ~12 min
+./mvnw -pl services/inventory-service -am verify                       # Phase 3 (R1, fence and sweeper races)
 
 # 5. Run Identity and the gateway locally against the Compose infrastructure
 infra/scripts/generate-jwt-keys.sh ../dcp-keys   # prints JWT_SIGNING_KEY_PATH/ID for the .env
@@ -156,7 +178,11 @@ IDENTITY_SERVICE_URL=http://localhost:8081 IDENTITY_ISSUER=http://identity-servi
 # 6. Run Catalog (port 8082; publishes as catalog-service; add CATALOG_SERVICE_URL=http://localhost:8082 to the gateway)
 CATALOG_DB_URL=jdbc:postgresql://localhost:5432/catalog_db VALKEY_HOST=localhost   IDENTITY_JWKS_URI=http://localhost:8081/.well-known/jwks.json ./mvnw -pl services/catalog-service spring-boot:run
 
-# 7. Stop (keeps data volumes)
+# 7. Run Inventory (port 8083; consumes inventory.commands.q/inventory.events.q as inventory-service;
+#    add INVENTORY_SERVICE_URL=http://localhost:8083 to the gateway)
+INVENTORY_DB_URL=jdbc:postgresql://localhost:5432/inventory_db   IDENTITY_JWKS_URI=http://localhost:8081/.well-known/jwks.json ./mvnw -pl services/inventory-service spring-boot:run
+
+# 8. Stop (keeps data volumes)
 docker compose -f infra/docker/docker-compose.yml down
 ```
 
@@ -181,5 +207,6 @@ docs/adr/   architecture decision records; docs/events.md: message catalogue
   [ADR-0002](docs/adr/0002-architecture-microservices-orchestrated-sagas.md) architecture,
   [ADR-0003](docs/adr/0003-quorum-queues-and-broker-managed-retry.md) messaging,
   [ADR-0004](docs/adr/0004-identity-token-endpoints-gateway-and-mapping.md) identity, gateway and mapping,
-  [ADR-0005](docs/adr/0005-outbox-relay-ordering-and-unroutable-events.md) outbox relay
+  [ADR-0005](docs/adr/0005-outbox-relay-ordering-and-unroutable-events.md) outbox relay,
+  [ADR-0006](docs/adr/0006-inventory-fencing-receipts-and-consumer-settlement.md) inventory fencing, receipts and consumer settlement
 - [`docs/events.md`](docs/events.md): message catalogue

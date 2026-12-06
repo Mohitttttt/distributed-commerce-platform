@@ -73,8 +73,8 @@ dcp:
     service-clients:
       - client-id: order-service
         secret: ${ORDER_SERVICE_CLIENT_SECRET}
-        scopes: catalog.products.read
-        audiences: catalog-service
+        scopes: catalog.products.read inventory.reservations.read
+        audiences: catalog-service inventory-service
 
 management:
   endpoints:

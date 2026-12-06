@@ -1,1 +1,2 @@
 com.dcp.messaging.outbox.OutboxAutoConfiguration
+com.dcp.messaging.inbox.InboxAutoConfiguration
