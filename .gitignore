@@ -103,3 +103,9 @@ infra/docker/data/
 !/AGENTS.md
 !/PROJECT_SPEC.md
 !/CODEX_REVIEW.md
+
+# Helm dependencies are rebuilt from Chart.lock (helm dependency build)
+infra/helm/*/charts/
+
+# IntelliJ HTTP client private environment (admin password)
+http/http-client.private.env.json

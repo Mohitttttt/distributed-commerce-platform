@@ -123,6 +123,52 @@ class OutboxRelayIT {
                 + "AND claim_token IS NULL AND last_error IS NULL", Integer.class)).isEqualTo(3);
     }
 
+    /**
+     * R6 / F21: while the broker is unreachable, business transactions still commit their outbox rows;
+     * the relay records the failure and keeps them pending. Once the broker is back, every row is
+     * published exactly once, in each aggregate's order.
+     */
+    @Test
+    void r6RowsWrittenWhileTheBrokerIsUnreachableStayPendingAndDrainOnceItReturns() throws Exception {
+        UUID product = UUID.randomUUID();
+        List<UUID> ids = new ArrayList<>(append(CatalogEvents.PRODUCT_CREATED, product, 0));
+
+        CachingConnectionFactory unreachable = new CachingConnectionFactory("127.0.0.1", 1);
+        unreachable.setVirtualHost("dcp");
+        unreachable.setPublisherConfirmType(CachingConnectionFactory.ConfirmType.CORRELATED);
+        unreachable.setPublisherReturns(true);
+        try {
+            OutboxProperties properties = properties("relay-outage", OPTIONAL);
+            OutboxRelay down = new OutboxRelay(store(properties),
+                    new OutboxPublisher(new RabbitTemplate(unreachable), properties.confirmTimeout()), properties, null);
+            down.relayOnce();
+            // The outage does not block writers: later rows of the aggregate are accepted and queue up.
+            ids.addAll(append(CatalogEvents.PRODUCT_CREATED, product, 1, 2));
+            down.relayOnce();
+        } finally {
+            unreachable.destroy();
+        }
+
+        assertThat(pending()).isEqualTo(3);
+        Map<String, Object> first = jdbc.queryForMap("SELECT attempts, last_error FROM outbox_message WHERE id = ?",
+                ids.get(0));
+        assertThat(((Number) first.get("attempts")).intValue()).isPositive();
+        assertThat((String) first.get("last_error")).isNotBlank();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM outbox_message WHERE published_at IS NOT NULL",
+                Integer.class)).isZero();
+
+        // The broker is back; the rows' retry backoff has elapsed.
+        jdbc.update("UPDATE outbox_message SET next_attempt_at = now() WHERE published_at IS NULL");
+        drain(relay(properties("relay-recovered", OPTIONAL)));
+
+        List<GetResponse> delivered = consume(EVENTS_QUEUE, 3);
+        assertThat(delivered).extracting(r -> r.getProps().getMessageId())
+                .containsExactly(ids.get(0).toString(), ids.get(1).toString(), ids.get(2).toString());
+        try (Connection connection = broker.connectAsAdministrator(); Channel channel = connection.createChannel()) {
+            assertThat(channel.queueDeclarePassive(EVENTS_QUEUE).getMessageCount()).as("each published once").isZero();
+        }
+    }
+
     @Test
     void anEventNobodySubscribesToIsRecordedAsPublishedNotRetried() {
         append(CatalogEvents.PRODUCT_UPDATED, UUID.randomUUID(), 1);

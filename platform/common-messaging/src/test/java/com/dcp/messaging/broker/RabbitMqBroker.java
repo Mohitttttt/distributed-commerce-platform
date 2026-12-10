@@ -169,6 +169,14 @@ public final class RabbitMqBroker {
         return container.getMappedPort(AMQP_PORT);
     }
 
+    public String adminUser() {
+        return adminUser;
+    }
+
+    public String adminPassword() {
+        return adminPassword;
+    }
+
     public String passwordOf(String applicationUser) {
         return applicationPasswords.get(applicationUser);
     }

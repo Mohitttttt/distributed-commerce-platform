@@ -4,7 +4,7 @@ A Java 21 / Spring Boot microservices platform for placing, cancelling and refun
 **orchestrated sagas**, a **transactional outbox**, and **RabbitMQ quorum queues** with
 broker-managed retry, designed to run entirely on one **8 GB laptop** (Docker capped at 4 GB).
 
-> **Status: Phases 0–7 complete.** Phase 0: infrastructure, messaging topology and broker
+> **Status: Phases 0–8 complete.** Phase 0: infrastructure, messaging topology and broker
 > security, verified. Phase 1: the Identity service, the API gateway and service-to-service
 > security. Phase 2: the Catalog service with a Valkey cache and the shared transactional
 > outbox relay, publishing product events to RabbitMQ under its own broker identity. Phase 3: the
@@ -22,9 +22,11 @@ broker-managed retry, designed to run entirely on one **8 GB laptop** (Docker ca
 > per event, delivered to a log or to Mailpit, with broker-managed retry and a DLQ. Phase 7:
 > observability. One OpenTelemetry trace follows an order from the gateway through the outbox and
 > RabbitMQ to inventory and payment and back. The §10 business metrics, five provisioned Grafana
-> dashboards and 14 Prometheus rules complete it. Every phase is tested against real PostgreSQL,
+> dashboards and 14 Prometheus rules complete it. Phase 8: resilience hardening. It adds a DLQ
+> replay tool, seven runbooks, a failure-coverage map, and an end-to-end suite that kills services
+> mid-saga. Every phase is tested against real PostgreSQL,
 > Valkey and RabbitMQ. [`PROJECT_SPEC.md`](PROJECT_SPEC.md) §16 lists the remaining phases
-> (resilience, CI/CD, Kubernetes).
+> (CI/CD, Kubernetes).
 
 ## Architecture
 
@@ -250,6 +252,62 @@ the deviations).
 Jaeger is pinned to **2.20.0**: 2.21 removed the internal `/api/services` endpoint that Grafana
 12.4's Jaeger data source calls (ADR-0010 §7).
 
+## Resilience hardening (Phase 8)
+
+| Requirement | Implementation | Verified by |
+|---|---|---|
+| R4: a service killed mid-saga recovers | Sagas, fences and the outbox are persistent; a restarted service resumes from the database | `ResilienceIT`: Order is hard-killed mid-placement and the order still reaches `CONFIRMED`. Payment is killed, so the saga hits its deadline, cancels, and after the restart compensates to `CANCELLED` with no stock held |
+| R6: broker outage loses no events | Outbox rows stay pending while the broker is unreachable; the relay backs off and drains when it returns | `OutboxRelayIT` R6 test |
+| R7, R8, R10, R12 and F18–F22, F36–F39 | Existing duplicate, redelivery, deadline and reconciliation suites | [`docs/failure-coverage.md`](docs/failure-coverage.md) maps each one to its tests |
+| DLQ replay | `DlqReplay` moves dead-lettered messages back to the exchange and routing key recorded in their `x-death` header. It acks a message only after a publisher confirm and no mandatory return. It supports `--dry-run` and `--max`, and refuses application users | `DlqReplayIT`; wrapper `infra/docker/rabbitmq/dlq-replay.sh` |
+| Runbooks | [DLQ replay](docs/runbooks/dlq-replay.md), [reconciliation and operator actions](docs/runbooks/reconciliation-and-operator-actions.md), [outbox backlog](docs/runbooks/outbox-backlog.md), [key and secret rotation](docs/runbooks/key-and-secret-rotation.md), [generation-fence recovery](docs/runbooks/generation-fence-recovery.md), [stuck saga](docs/runbooks/stuck-saga-investigation.md), [database recovery](docs/runbooks/database-recovery.md) | Each runbook links the alert that sends you there and the test that proves its procedure |
+
+### End-to-end tests
+
+`e2e-tests` drives the running platform only through the gateway. It covers:
+
+- **Order outcomes:** confirmed, out of stock, declined payment, customer cancel, admin refund;
+- **Idempotency (R3):** the same `Idempotency-Key` returns the same order;
+- **Kill and restart (R4):** the services are killed mid-saga and restarted.
+
+The suite is opt-in (`-Pe2e`). A command template controls the services:
+
+```bash
+# against Compose (the services profile, Phase 9)
+docker compose -f infra/docker/docker-compose.yml --profile services up -d --build --wait
+set -a; . infra/docker/.env; set +a
+E2E_ADMIN_EMAIL=$IDENTITY_BOOTSTRAP_ADMIN_EMAIL E2E_ADMIN_PASSWORD=$IDENTITY_BOOTSTRAP_ADMIN_PASSWORD \
+  ./mvnw -Pe2e -pl e2e-tests verify "-De2e.control=bash e2e-tests/scripts/compose-services.sh {action} {service}"
+
+# against host JVMs (less memory than seven containers)
+e2e-tests/scripts/host-services.sh start-all
+./mvnw -Pe2e -pl e2e-tests verify "-De2e.control=bash e2e-tests/scripts/host-services.sh {action} {service}"
+```
+
+## Demo
+
+With the stack running (Compose `services` profile, or the host JVMs), this script walks one
+customer through the whole flow:
+
+```bash
+infra/demo.sh        # admin from infra/docker/.env (or E2E_ADMIN_EMAIL/PASSWORD); gateway http://localhost:8080
+```
+
+It logs in as the administrator, creates two products and restocks them. Then it plays four
+deterministic outcomes: an order that is **confirmed**, one **rejected** for insufficient stock, one
+whose payment the simulator **declines** (666.66) so the saga compensates to `CANCELLED`, and an
+administrator **refund** of the confirmed order. It prints each final state, the restored stock and
+the links to follow them:
+
+- **Jaeger** (<http://localhost:16686>): each order's single trace across gateway, order,
+  inventory and payment;
+- **Grafana** (<http://localhost:3000>): the saga, outbox and messaging dashboards;
+- **RabbitMQ** (<http://localhost:15672>): the queues.
+
+To see the traces and dashboards, start the `observability` profile first and the services with
+`DCP_TRACING_EXPORT_ENABLED=true`. The [`http/`](http/) folder has the same calls as `.http` files
+for IntelliJ or VS Code REST Client.
+
 ## Quick start (Windows + Docker Desktop/WSL2, Linux, macOS)
 
 Prerequisites: JDK 21, Docker with Compose v2. Git Bash on Windows for the provisioning script.
@@ -315,7 +373,10 @@ services/   api-gateway, identity, catalog, inventory, order, payment, notificat
 infra/docker/   Compose stack, Postgres init, RabbitMQ conf/topology/ACL/provisioning,
                 observability/ (collector, Jaeger, Prometheus rules, Grafana provisioning)
 infra/scripts/  JWT signing-key generation (keys are written outside the repository)
-docs/adr/   architecture decision records; docs/events.md: message catalogue
+e2e-tests/      end-to-end suite through the gateway (-Pe2e) and service-control scripts
+http/           .http request collections for manual exploration
+docs/adr/   architecture decision records; docs/events.md: message catalogue;
+docs/runbooks/  operations; docs/failure-coverage.md: failure cases mapped to tests
 ```
 
 ## Documentation
@@ -332,3 +393,6 @@ docs/adr/   architecture decision records; docs/events.md: message catalogue
   [ADR-0009](docs/adr/0009-notification-delivery-retry-and-recipients.md) notification delivery,
   [ADR-0010](docs/adr/0010-observability-tracing-metrics-and-alerting.md) observability
 - [`docs/events.md`](docs/events.md): message catalogue
+- [`docs/runbooks/`](docs/runbooks/): DLQ replay, reconciliation and operator actions, outbox
+  backlog, key and secret rotation, generation-fence recovery, stuck sagas, database recovery
+- [`docs/failure-coverage.md`](docs/failure-coverage.md): every failure case (F*, R*) and its test

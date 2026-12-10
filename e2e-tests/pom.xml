@@ -14,8 +14,56 @@
     <artifactId>e2e-tests</artifactId>
 
     <name>DCP :: E2E Tests</name>
-    <description>REST Assured end-to-end suites against the composed system; run only with -Pe2e.</description>
+    <description>End-to-end suites against the running system, through the gateway only; run with -Pe2e.</description>
 
-    <!-- Skeleton only (Phase 0.2). Dependencies are added in the phase that implements
-         this module; versions come from platform/platform-bom (no version literals). -->
+    <!-- Black-box: no dependency on any service module. The suites talk HTTP to the gateway and,
+         for the failure scenarios, stop and start services through the command in
+         -De2e.control (see README and e2e-tests/scripts). Versions come from the BOM. -->
+    <dependencies>
+        <dependency>
+            <groupId>tools.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.assertj</groupId>
+            <artifactId>assertj-core</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.awaitility</groupId>
+            <artifactId>awaitility</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-failsafe-plugin</artifactId>
+                <configuration>
+                    <!-- One scenario at a time: the failure scenarios stop and start shared services. -->
+                    <forkCount>1</forkCount>
+                    <reuseForks>true</reuseForks>
+                    <systemPropertyVariables>
+                        <e2e.gateway>${e2e.gateway}</e2e.gateway>
+                        <e2e.control>${e2e.control}</e2e.control>
+                        <!-- The control command runs from the repository root, whatever the fork's directory. -->
+                        <e2e.root>${project.basedir}/..</e2e.root>
+                    </systemPropertyVariables>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+
+    <properties>
+        <e2e.gateway>http://localhost:8080</e2e.gateway>
+        <e2e.control></e2e.control>
+    </properties>
 </project>

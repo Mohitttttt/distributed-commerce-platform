@@ -1,0 +1,93 @@
+### Distributed Commerce Platform: manual exploration through the gateway.
+### IntelliJ HTTP Client or VS Code REST Client. Set adminEmail / adminPassword in
+### http-client.private.env.json (git-ignored, see http-client.env.json) to your .env's
+### IDENTITY_BOOTSTRAP_ADMIN_EMAIL / IDENTITY_BOOTSTRAP_ADMIN_PASSWORD.
+
+@gateway = {{gateway}}
+
+### 1. Register a customer (202; UserRegistered goes out through Identity's outbox)
+POST {{gateway}}/api/v1/auth/register
+Content-Type: application/json
+
+{ "email": "{{customerEmail}}", "password": "{{customerPassword}}" }
+
+### 2. Log in as the customer
+# @name customerLogin
+POST {{gateway}}/api/v1/auth/login
+Content-Type: application/json
+
+{ "email": "{{customerEmail}}", "password": "{{customerPassword}}" }
+
+> {% client.global.set("customerToken", response.body.accessToken); %}
+
+### 3. Log in as the administrator
+# @name adminLogin
+POST {{gateway}}/api/v1/auth/login
+Content-Type: application/json
+
+{ "email": "{{adminEmail}}", "password": "{{adminPassword}}" }
+
+> {% client.global.set("adminToken", response.body.accessToken); %}
+
+### 4. Who am I (401 without the token)
+GET {{gateway}}/api/v1/users/me
+Authorization: Bearer {{customerToken}}
+
+### 5. Create a product (admin; ProductCreated reaches Inventory through RabbitMQ)
+POST {{gateway}}/api/v1/products
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+Idempotency-Key: {{$uuid}}
+
+{ "sku": "HTTP-001", "name": "Widget", "price": "19.99", "currency": "EUR", "status": "ACTIVE" }
+
+> {% client.global.set("productId", response.body.id); %}
+
+### 6. Browse products (cached in Valkey)
+GET {{gateway}}/api/v1/products?page=0&size=20
+
+### 7. Restock (admin)
+POST {{gateway}}/api/v1/inventory/HTTP-001/adjustments
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+Idempotency-Key: {{$uuid}}
+
+{ "type": "RESTOCK", "quantityDelta": 10, "reason": "manual exploration" }
+
+### 8. Stock level (admin)
+GET {{gateway}}/api/v1/inventory/HTTP-001
+Authorization: Bearer {{adminToken}}
+
+### 9. Place an order (202; the placement saga runs asynchronously). Repeat with the same
+###    Idempotency-Key to see R3: the same order comes back.
+POST {{gateway}}/api/v1/orders
+Authorization: Bearer {{customerToken}}
+Content-Type: application/json
+Idempotency-Key: {{$uuid}}
+
+{ "lines": [ { "productId": "{{productId}}", "quantity": 2 } ] }
+
+> {% client.global.set("orderId", response.body.id); %}
+
+### 10. Order status and saga (PENDING -> ... -> CONFIRMED)
+GET {{gateway}}/api/v1/orders/{{orderId}}
+Authorization: Bearer {{customerToken}}
+
+### 11. Customer cancel (before commit: compensation; after CONFIRMED: 409)
+POST {{gateway}}/api/v1/orders/{{orderId}}/cancel
+Authorization: Bearer {{customerToken}}
+Content-Type: application/json
+
+{}
+
+### 12. Payment of the order (admin view)
+GET {{gateway}}/api/v1/payments?orderId={{orderId}}
+Authorization: Bearer {{adminToken}}
+
+### 13. Admin refund of a confirmed order (202; a second refund is 409)
+POST {{gateway}}/api/v1/admin/orders/{{orderId}}/refund
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+Idempotency-Key: {{$uuid}}
+
+{}
