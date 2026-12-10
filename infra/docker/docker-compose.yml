@@ -26,6 +26,40 @@
 # =============================================================================
 name: dcp
 
+# Shared definitions for the `services` profile (Phase 9).
+x-spring-build: &spring-build
+  context: ../..
+  dockerfile: infra/docker/service/Dockerfile
+
+x-spring-env: &spring-env
+  RABBITMQ_HOST: rabbitmq
+  IDENTITY_ISSUER: http://identity-service:8081
+  IDENTITY_JWKS_URI: http://identity-service:8081/.well-known/jwks.json
+  IDENTITY_TOKEN_URI: http://identity-service:8081/oauth2/token
+  DCP_TRACING_EXPORT_ENABLED: ${DCP_TRACING_EXPORT_ENABLED:-false}
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://otel-collector:4318/v1/traces
+
+x-spring-health: &spring-health
+  interval: 15s
+  timeout: 5s
+  retries: 5
+  start_period: 180s
+  start_interval: 3s
+
+x-spring-service: &spring-service
+  profiles: ["services"]
+  restart: "no"
+  networks:
+    - backend
+  read_only: true
+  tmpfs:
+    - /tmp:size=64m
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  stop_grace_period: 30s
+
 services:
   postgres:
     image: postgres:18.7-alpine3.24@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
@@ -342,6 +376,155 @@ services:
           memory: 256M
           cpus: "1.0"
 
+  # ---------------------------------------------------------------------------------------------
+  # Profile services (Phase 9, ADR-0011): the seven Spring services as containers, built from
+  # infra/docker/service/Dockerfile after `./mvnw package`. Used by CI's E2E job and on machines
+  # with room for it: the profile needs about 3 GiB on top of core infra (limits below), more than
+  # the local 2.5-4 GB WSL budget, where the services run as host JVMs instead
+  # (e2e-tests/scripts/host-services.sh). Only the gateway publishes a port.
+  #   ./mvnw -B package -DskipTests
+  #   docker compose -f infra/docker/docker-compose.yml --profile services up -d --build --wait
+  # ---------------------------------------------------------------------------------------------
+  identity-service:
+    <<: *spring-service
+    build: { <<: *spring-build, args: { SERVICE: identity-service } }
+    image: dcp/identity-service:local
+    hostname: identity-service
+    environment:
+      <<: *spring-env
+      IDENTITY_DB_URL: jdbc:postgresql://postgres:5432/identity_db
+      IDENTITY_DB_USER: ${IDENTITY_DB_USER:?}
+      IDENTITY_DB_PASSWORD: ${IDENTITY_DB_PASSWORD:?}
+      IDENTITY_RABBITMQ_USER: ${IDENTITY_RABBITMQ_USER:?}
+      IDENTITY_RABBITMQ_PASSWORD: ${IDENTITY_RABBITMQ_PASSWORD:?}
+      VALKEY_HOST: valkey
+      VALKEY_PASSWORD: ${VALKEY_PASSWORD:?}
+      JWT_SIGNING_KEY_PATH: /run/secrets/jwt-signing-key
+      JWT_SIGNING_KEY_ID: ${JWT_SIGNING_KEY_ID:?}
+      ORDER_SERVICE_CLIENT_SECRET: ${ORDER_SERVICE_CLIENT_SECRET:?}
+      IDENTITY_BOOTSTRAP_ADMIN_EMAIL: ${IDENTITY_BOOTSTRAP_ADMIN_EMAIL:-}
+      IDENTITY_BOOTSTRAP_ADMIN_PASSWORD: ${IDENTITY_BOOTSTRAP_ADMIN_PASSWORD:-}
+    secrets:
+      - jwt-signing-key
+    healthcheck: { <<: *spring-health, test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8081 && printf 'GET /actuator/health/readiness HTTP/1.0\r\n\r\n' >&3 && grep -q UP <&3"] }
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      valkey: { condition: service_healthy }
+    deploy: { resources: { limits: { memory: 448M, cpus: "1.0" } } }
+
+  catalog-service:
+    <<: *spring-service
+    build: { <<: *spring-build, args: { SERVICE: catalog-service } }
+    image: dcp/catalog-service:local
+    hostname: catalog-service
+    environment:
+      <<: *spring-env
+      CATALOG_DB_URL: jdbc:postgresql://postgres:5432/catalog_db
+      CATALOG_DB_USER: ${CATALOG_DB_USER:?}
+      CATALOG_DB_PASSWORD: ${CATALOG_DB_PASSWORD:?}
+      CATALOG_RABBITMQ_USER: ${CATALOG_RABBITMQ_USER:?}
+      CATALOG_RABBITMQ_PASSWORD: ${CATALOG_RABBITMQ_PASSWORD:?}
+      VALKEY_HOST: valkey
+      VALKEY_PASSWORD: ${VALKEY_PASSWORD:?}
+    healthcheck: { <<: *spring-health, test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8082 && printf 'GET /actuator/health/readiness HTTP/1.0\r\n\r\n' >&3 && grep -q UP <&3"] }
+    depends_on:
+      identity-service: { condition: service_healthy }
+    deploy: { resources: { limits: { memory: 448M, cpus: "1.0" } } }
+
+  inventory-service:
+    <<: *spring-service
+    build: { <<: *spring-build, args: { SERVICE: inventory-service } }
+    image: dcp/inventory-service:local
+    hostname: inventory-service
+    environment:
+      <<: *spring-env
+      INVENTORY_DB_URL: jdbc:postgresql://postgres:5432/inventory_db
+      INVENTORY_DB_USER: ${INVENTORY_DB_USER:?}
+      INVENTORY_DB_PASSWORD: ${INVENTORY_DB_PASSWORD:?}
+      INVENTORY_RABBITMQ_USER: ${INVENTORY_RABBITMQ_USER:?}
+      INVENTORY_RABBITMQ_PASSWORD: ${INVENTORY_RABBITMQ_PASSWORD:?}
+    healthcheck: { <<: *spring-health, test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8083 && printf 'GET /actuator/health/readiness HTTP/1.0\r\n\r\n' >&3 && grep -q UP <&3"] }
+    depends_on:
+      identity-service: { condition: service_healthy }
+    deploy: { resources: { limits: { memory: 384M, cpus: "1.0" } } }
+
+  payment-service:
+    <<: *spring-service
+    build: { <<: *spring-build, args: { SERVICE: payment-service } }
+    image: dcp/payment-service:local
+    hostname: payment-service
+    environment:
+      <<: *spring-env
+      PAYMENT_DB_URL: jdbc:postgresql://postgres:5432/payment_db
+      PAYMENT_DB_USER: ${PAYMENT_DB_USER:?}
+      PAYMENT_DB_PASSWORD: ${PAYMENT_DB_PASSWORD:?}
+      PAYMENT_RABBITMQ_USER: ${PAYMENT_RABBITMQ_USER:?}
+      PAYMENT_RABBITMQ_PASSWORD: ${PAYMENT_RABBITMQ_PASSWORD:?}
+      DCP_PAYMENT_SIMULATION_LATENCY: ${DCP_PAYMENT_SIMULATION_LATENCY:-0s}
+    healthcheck: { <<: *spring-health, test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8085 && printf 'GET /actuator/health/readiness HTTP/1.0\r\n\r\n' >&3 && grep -q UP <&3"] }
+    depends_on:
+      identity-service: { condition: service_healthy }
+    deploy: { resources: { limits: { memory: 384M, cpus: "1.0" } } }
+
+  order-service:
+    <<: *spring-service
+    build: { <<: *spring-build, args: { SERVICE: order-service } }
+    image: dcp/order-service:local
+    hostname: order-service
+    environment:
+      <<: *spring-env
+      ORDER_DB_URL: jdbc:postgresql://postgres:5432/order_db
+      ORDER_DB_USER: ${ORDER_DB_USER:?}
+      ORDER_DB_PASSWORD: ${ORDER_DB_PASSWORD:?}
+      ORDER_RABBITMQ_USER: ${ORDER_RABBITMQ_USER:?}
+      ORDER_RABBITMQ_PASSWORD: ${ORDER_RABBITMQ_PASSWORD:?}
+      ORDER_SERVICE_CLIENT_SECRET: ${ORDER_SERVICE_CLIENT_SECRET:?}
+      DCP_SAGA_STEPTIMEOUT: ${DCP_SAGA_STEPTIMEOUT:-30s}
+      DCP_SAGA_PRECOMMITDEADLINE: ${DCP_SAGA_PRECOMMITDEADLINE:-5m}
+      DCP_RECONCILIATION_BACKOFF_INITIAL: ${DCP_RECONCILIATION_BACKOFF_INITIAL:-1m}
+    healthcheck: { <<: *spring-health, test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8084 && printf 'GET /actuator/health/readiness HTTP/1.0\r\n\r\n' >&3 && grep -q UP <&3"] }
+    depends_on:
+      catalog-service: { condition: service_healthy }
+      inventory-service: { condition: service_healthy }
+      payment-service: { condition: service_healthy }
+    deploy: { resources: { limits: { memory: 384M, cpus: "1.0" } } }
+
+  notification-service:
+    <<: *spring-service
+    build: { <<: *spring-build, args: { SERVICE: notification-service } }
+    image: dcp/notification-service:local
+    hostname: notification-service
+    environment:
+      <<: *spring-env
+      NOTIFICATION_DB_URL: jdbc:postgresql://postgres:5432/notification_db
+      NOTIFICATION_DB_USER: ${NOTIFICATION_DB_USER:?}
+      NOTIFICATION_DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD:?}
+      NOTIFICATION_RABBITMQ_USER: ${NOTIFICATION_RABBITMQ_USER:?}
+      NOTIFICATION_RABBITMQ_PASSWORD: ${NOTIFICATION_RABBITMQ_PASSWORD:?}
+    healthcheck: { <<: *spring-health, test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8086 && printf 'GET /actuator/health/readiness HTTP/1.0\r\n\r\n' >&3 && grep -q UP <&3"] }
+    depends_on:
+      identity-service: { condition: service_healthy }
+    deploy: { resources: { limits: { memory: 384M, cpus: "1.0" } } }
+
+  api-gateway:
+    <<: *spring-service
+    build: { <<: *spring-build, args: { SERVICE: api-gateway } }
+    image: dcp/api-gateway:local
+    hostname: api-gateway
+    environment:
+      <<: *spring-env
+      VALKEY_HOST: valkey
+      VALKEY_PASSWORD: ${VALKEY_PASSWORD:?}
+      GATEWAY_CORS_ALLOWED_ORIGINS: ${GATEWAY_CORS_ALLOWED_ORIGINS:-}
+    ports:
+      - "127.0.0.1:8080:8080"   # the system's only entry point
+    healthcheck: { <<: *spring-health, test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /actuator/health/readiness HTTP/1.0\r\n\r\n' >&3 && grep -q UP <&3"] }
+    depends_on:
+      order-service: { condition: service_healthy }
+      notification-service: { condition: service_healthy }
+    deploy: { resources: { limits: { memory: 384M, cpus: "1.0" } } }
+
 networks:
   backend:
     name: dcp-backend
@@ -352,3 +535,9 @@ volumes:
     name: dcp-pg-data
   rabbitmq-data:
     name: dcp-rabbitmq-data
+
+secrets:
+  # The identity signing key, mounted read-only at /run/secrets/jwt-signing-key (profile services).
+  # Compose bind-mounts the file with its host permissions: it must be readable by uid 10001.
+  jwt-signing-key:
+    file: ${JWT_SIGNING_KEY_FILE:-./secrets/jwt-signing-key.pem}

@@ -4,7 +4,7 @@ A Java 21 / Spring Boot microservices platform for placing, cancelling and refun
 **orchestrated sagas**, a **transactional outbox**, and **RabbitMQ quorum queues** with
 broker-managed retry, designed to run entirely on one **8 GB laptop** (Docker capped at 4 GB).
 
-> **Status: Phases 0–8 complete.** Phase 0: infrastructure, messaging topology and broker
+> **Status: Phases 0–9 complete.** Phase 0: infrastructure, messaging topology and broker
 > security, verified. Phase 1: the Identity service, the API gateway and service-to-service
 > security. Phase 2: the Catalog service with a Valkey cache and the shared transactional
 > outbox relay, publishing product events to RabbitMQ under its own broker identity. Phase 3: the
@@ -24,9 +24,10 @@ broker-managed retry, designed to run entirely on one **8 GB laptop** (Docker ca
 > RabbitMQ to inventory and payment and back. The §10 business metrics, five provisioned Grafana
 > dashboards and 14 Prometheus rules complete it. Phase 8: resilience hardening. It adds a DLQ
 > replay tool, seven runbooks, a failure-coverage map, and an end-to-end suite that kills services
-> mid-saga. Every phase is tested against real PostgreSQL,
-> Valkey and RabbitMQ. [`PROJECT_SPEC.md`](PROJECT_SPEC.md) §16 lists the remaining phases
-> (CI/CD, Kubernetes).
+> mid-saga. Phase 9: CI/CD on GitHub Actions: tests with coverage, Trivy scans, non-root images,
+> and E2E on Compose. Every phase is tested against real PostgreSQL,
+> Valkey and RabbitMQ. [`PROJECT_SPEC.md`](PROJECT_SPEC.md) §16 lists the remaining phase
+> (Kubernetes).
 
 ## Architecture
 
@@ -273,7 +274,7 @@ Jaeger is pinned to **2.20.0**: 2.21 removed the internal `/api/services` endpoi
 The suite is opt-in (`-Pe2e`). A command template controls the services:
 
 ```bash
-# against Compose (the services profile, Phase 9)
+# against Compose (what CI runs)
 docker compose -f infra/docker/docker-compose.yml --profile services up -d --build --wait
 set -a; . infra/docker/.env; set +a
 E2E_ADMIN_EMAIL=$IDENTITY_BOOTSTRAP_ADMIN_EMAIL E2E_ADMIN_PASSWORD=$IDENTITY_BOOTSTRAP_ADMIN_PASSWORD \
@@ -283,6 +284,22 @@ E2E_ADMIN_EMAIL=$IDENTITY_BOOTSTRAP_ADMIN_EMAIL E2E_ADMIN_PASSWORD=$IDENTITY_BOO
 e2e-tests/scripts/host-services.sh start-all
 ./mvnw -Pe2e -pl e2e-tests verify "-De2e.control=bash e2e-tests/scripts/host-services.sh {action} {service}"
 ```
+
+## CI/CD (Phase 9)
+
+[`ci.yml`](.github/workflows/ci.yml) runs on free GitHub-hosted runners. It pushes nothing to a
+registry, and its only credential is the read-only `GITHUB_TOKEN`
+([ADR-0011](docs/adr/0011-ci-pipeline-and-container-images.md)).
+
+| Job | Runs on | Checks |
+|---|---|---|
+| `verify` | PRs and pushes | every unit and Testcontainers test, JaCoCo coverage report |
+| `scan` | PRs and pushes | Trivy: misconfigurations (Dockerfile, workflows) and committed secrets |
+| `images` | PRs and pushes | builds the seven images from one Dockerfile (JRE only, uid 10001, layered), verifies they are non-root, and scans each for dependency and OS CVEs |
+| `e2e` | `main` | the full stack in Compose and the E2E suite, including the kill and restart scenarios |
+
+The ephemeral credentials come from `infra/ci/make-env.sh`: random passwords and a throwaway JWT
+key, created per job. Every action is pinned to a commit SHA.
 
 ## Demo
 
@@ -372,6 +389,8 @@ platform/   common-events, common-messaging, common-web, common-test, platform-b
 services/   api-gateway, identity, catalog, inventory, order, payment, notification
 infra/docker/   Compose stack, Postgres init, RabbitMQ conf/topology/ACL/provisioning,
                 observability/ (collector, Jaeger, Prometheus rules, Grafana provisioning)
+infra/docker/service/  the one Dockerfile for every service
+infra/ci/       ephemeral CI secrets; .github/workflows/ci.yml: the pipeline
 infra/scripts/  JWT signing-key generation (keys are written outside the repository)
 e2e-tests/      end-to-end suite through the gateway (-Pe2e) and service-control scripts
 http/           .http request collections for manual exploration
@@ -391,7 +410,8 @@ docs/runbooks/  operations; docs/failure-coverage.md: failure cases mapped to te
   [ADR-0007](docs/adr/0007-order-saga-orchestration-handoff-and-deadlines.md) order saga, handoff and deadlines,
   [ADR-0008](docs/adr/0008-payment-reconciliation-and-property-tests.md) payment and reconciliation,
   [ADR-0009](docs/adr/0009-notification-delivery-retry-and-recipients.md) notification delivery,
-  [ADR-0010](docs/adr/0010-observability-tracing-metrics-and-alerting.md) observability
+  [ADR-0010](docs/adr/0010-observability-tracing-metrics-and-alerting.md) observability,
+  [ADR-0011](docs/adr/0011-ci-pipeline-and-container-images.md) CI and images
 - [`docs/events.md`](docs/events.md): message catalogue
 - [`docs/runbooks/`](docs/runbooks/): DLQ replay, reconciliation and operator actions, outbox
   backlog, key and secret rotation, generation-fence recovery, stuck sagas, database recovery

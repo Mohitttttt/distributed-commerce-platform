@@ -1,0 +1,172 @@
+# CI (PROJECT_SPEC.md §15, ADR-0011). Free GitHub-hosted runners only; nothing is pushed to a
+# registry; the only credential is the job's GITHUB_TOKEN (read-only contents).
+#
+#   verify  every PR and push: unit + Testcontainers ITs with JaCoCo coverage
+#   scan    every PR and push: misconfiguration and secret scan of the repository (Trivy)
+#   images  every PR and push: the seven service images built locally and each scanned, never pushed
+#   e2e     push to main and manual runs: the full stack in Compose and the E2E suite through
+#           the gateway, including the kill-and-restart scenarios (R4)
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  MAVEN_ARGS: -B -ntp
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    # Every Testcontainers suite, one module after another (the broker gates alone take ~25 min).
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Verify (unit + integration tests, coverage)
+        run: ./mvnw -Pcoverage verify
+      - name: Upload test and coverage reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-reports
+          path: |
+            **/target/surefire-reports/
+            **/target/failsafe-reports/
+            **/target/site/jacoco/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Misconfigurations (Dockerfile, workflows) and committed secrets. Dependency CVEs are
+      # gated in the images job, which scans every runtime jar of all seven images: a filesystem
+      # scan of the poms would resolve each BOM from Maven Central and fail on rate limits (429).
+      - name: Misconfigurations and secrets
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: misconfig,secret
+          severity: CRITICAL,HIGH
+          exit-code: '1'
+        env:
+          TRIVY_OFFLINE_SCAN: 'true'
+
+  images:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Package services
+        run: ./mvnw package -DskipTests
+      - name: Build images (local only, no push)
+        run: |
+          for svc in api-gateway identity-service catalog-service inventory-service order-service \
+                     payment-service notification-service; do
+            docker build -f infra/docker/service/Dockerfile --build-arg SERVICE=$svc -t dcp/$svc:ci .
+          done
+          docker images 'dcp/*'
+      - name: Check images run as non-root
+        run: |
+          for image in $(docker images 'dcp/*' --format '{{.Repository}}:{{.Tag}}'); do
+            user=$(docker image inspect -f '{{.Config.User}}' "$image")
+            [ "$user" = "10001:10001" ] || { echo "$image runs as '$user'"; exit 1; }
+          done
+      - name: Scan every image
+        # One Trivy (pinned by digest) for all seven: each image carries a different jar and so a
+        # different dependency set. The vulnerability database is downloaded once into a cache.
+        env:
+          TRIVY_IMAGE: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+        run: |
+          mkdir -p "$RUNNER_TEMP/trivy-cache"
+          failed=0
+          for image in $(docker images 'dcp/*' --format '{{.Repository}}:{{.Tag}}'); do
+            echo "::group::$image"
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+              -v "$RUNNER_TEMP/trivy-cache:/root/.cache" "$TRIVY_IMAGE" image --no-progress \
+              --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 "$image" || failed=1
+            echo "::endgroup::"
+          done
+          exit $failed
+
+  e2e:
+    if: github.event_name != 'pull_request'
+    needs: [verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # E2E timings (README "End-to-end tests"): a 3 s payment latency lets a cancel overtake the
+      # saga; short saga deadlines and a 10 s reconciliation backoff keep the outage scenario short.
+      DCP_PAYMENT_SIMULATION_LATENCY: 3s
+      DCP_SAGA_STEPTIMEOUT: 5s
+      DCP_SAGA_PRECOMMITDEADLINE: 30s
+      DCP_RECONCILIATION_BACKOFF_INITIAL: 10s
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Package services
+        run: ./mvnw package -DskipTests
+      - name: Ephemeral secrets
+        run: infra/ci/make-env.sh "$RUNNER_TEMP/dcp-keys"
+      - name: Start infrastructure and provision the broker
+        run: |
+          docker compose -f infra/docker/docker-compose.yml up -d --wait postgres rabbitmq valkey
+          infra/docker/rabbitmq/provision.sh
+      - name: Start services
+        run: docker compose -f infra/docker/docker-compose.yml --profile services up -d --build --wait --wait-timeout 600
+      - name: E2E suite
+        run: |
+          set -a; . infra/docker/.env; set +a
+          export E2E_ADMIN_EMAIL="$IDENTITY_BOOTSTRAP_ADMIN_EMAIL" E2E_ADMIN_PASSWORD="$IDENTITY_BOOTSTRAP_ADMIN_PASSWORD"
+          ./mvnw -Pe2e -pl e2e-tests verify \
+            -De2e.gateway=http://localhost:8080 \
+            "-De2e.control=bash e2e-tests/scripts/compose-services.sh {action} {service}"
+      - name: Service logs
+        if: failure()
+        run: docker compose -f infra/docker/docker-compose.yml --profile services logs --no-color --tail 300 > "$RUNNER_TEMP/compose.log" || true
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-logs
+          path: |
+            ${{ runner.temp }}/compose.log
+            e2e-tests/target/failsafe-reports/
+          retention-days: 7
+      - name: Tear down
+        if: always()
+        run: docker compose -f infra/docker/docker-compose.yml --profile services down -v

@@ -1,0 +1,3 @@
+# Only the packaged service jars may enter a build context (infra/docker/service/Dockerfile).
+*
+!services/*/target/*-0.1.0-SNAPSHOT.jar
