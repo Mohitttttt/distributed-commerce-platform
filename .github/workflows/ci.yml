@@ -42,7 +42,17 @@ jobs:
           java-version: '21'
           cache: maven
       - name: Verify (unit + integration tests, coverage)
-        run: ./mvnw -Pcoverage verify
+        run: |
+          set -o pipefail
+          ./mvnw -B -Pcoverage verify 2>&1 | tee verify.log
+      # Puts Maven's error summary (failed tests, failed module) on the run page as one annotation,
+      # so the cause is visible without opening the full log.
+      - name: Summarize the failure
+        if: failure()
+        run: |
+          summary="$(grep -E '^\[ERROR\]' verify.log | grep -vE '^\[ERROR\] *$|Help 1|re-run Maven|-> \[Help' | head -40 | cut -c1-300)"
+          summary="${summary//'%'/'%25'}"
+          echo "::error title=verify failed::${summary//$'\n'/%0A}"
       - name: Upload test and coverage reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
