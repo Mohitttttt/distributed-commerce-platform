@@ -1,5 +1,7 @@
 # Distributed Commerce & Order Management Platform
 
+[![CI](https://github.com/Mohitttttt/distributed-commerce-platform/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Mohitttttt/distributed-commerce-platform/actions/workflows/ci.yml)
+
 A Java 21 / Spring Boot microservices platform for placing, cancelling and refunding orders with
 **orchestrated sagas**, a **transactional outbox**, and **RabbitMQ quorum queues** with
 broker-managed retry, designed to run entirely on one **8 GB laptop** (Docker capped at 4 GB).
