@@ -50,8 +50,10 @@ jobs:
       - name: Summarize the failure
         if: failure()
         run: |
-          summary="$(grep -E '^\[ERROR\]' verify.log | grep -vE '^\[ERROR\] *$|Help 1|re-run Maven|-> \[Help' | head -40 | cut -c1-300)"
+          summary="$(grep -E '^\[ERROR\]' verify.log | grep -vE '^\[ERROR\] *$|Help 1|re-run Maven|-> \[Help' | head -40 | cut -c1-300 || true)"
+          summary="${summary:-no [ERROR] lines in verify.log; see the full log}"
           summary="${summary//'%'/'%25'}"
+          summary="${summary//$'\r'/'%0D'}"
           echo "::error title=verify failed::${summary//$'\n'/%0A}"
       - name: Upload test and coverage reports
         if: always()
@@ -201,7 +203,13 @@ jobs:
       - name: Package services
         run: ./mvnw package -DskipTests
       - name: Ephemeral secrets
-        run: infra/ci/make-env.sh "$RUNNER_TEMP/dcp-keys"
+        run: |
+          infra/ci/make-env.sh "$RUNNER_TEMP/dcp-keys"
+          # Generated at run time, so GitHub does not know them: mask every password and client
+          # secret in all later output, annotations included.
+          grep -E '^[A-Z0-9_]*(PASSWORD|SECRET)=' infra/docker/.env | cut -d= -f2- | while IFS= read -r value; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
       - name: Start infrastructure and provision the broker
         run: |
           docker compose -f infra/docker/docker-compose.yml up -d --wait postgres rabbitmq valkey
@@ -219,8 +227,10 @@ jobs:
       - name: Summarize the failure
         if: failure()
         run: |
-          summary="$(grep -E '^\[ERROR\]' e2e.log | grep -vE '^\[ERROR\] *$|Help 1|re-run Maven|-> \[Help' | head -40 | cut -c1-300)"
+          summary="$(grep -E '^\[ERROR\]' e2e.log | grep -vE '^\[ERROR\] *$|Help 1|re-run Maven|-> \[Help' | head -40 | cut -c1-300 || true)"
+          summary="${summary:-no [ERROR] lines in e2e.log; see the full log}"
           summary="${summary//'%'/'%25'}"
+          summary="${summary//$'\r'/'%0D'}"
           echo "::error title=e2e failed::${summary//$'\n'/%0A}"
       - name: Service logs
         if: failure()
