@@ -1,0 +1,136 @@
+{{- /* Broker provisioning (PROJECT_SPEC.md §7.1, §7.5, ADR-0003): the Kubernetes counterpart of
+       infra/docker/rabbitmq/provision.sh, through the management HTTP API. Imports the committed
+       topology, then creates or updates one least-privilege user per service with the permission
+       and topic-permission matrix of access-control.json, and removes guest. Idempotent; runs
+       on every install and upgrade. Passwords reach curl through a netrc file and stdin only,
+       never its command line. */}}
+{{- $acl := .Files.Get "files/access-control.json" | fromJson }}
+{{- $vhost := $acl.vhost }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rabbitmq-provisioning
+  labels:
+    {{- include "dcp.labels" . | nindent 4 }}
+data:
+  topology.json: |
+    {{- .Files.Get "files/topology.json" | nindent 4 }}
+  provision.sh: |
+    set -eu
+    api="{{ .Values.rabbitmq.provisioning.managementUrl }}/api"
+    host="$(echo "$api" | sed -E 's#^[a-z]+://([^:/]+).*#\1#')"
+    umask 077
+    printf 'machine %s login %s password %s\n' "$host" "$RABBITMQ_ADMIN_USER" "$RABBITMQ_ADMIN_PASSWORD" > /tmp/netrc
+    call() { curl -sS --fail-with-body --netrc-file /tmp/netrc -H 'content-type: application/json' "$@"; }
+    json_string() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+
+    echo "provision: waiting for the management API"
+    i=0; until call -o /dev/null "$api/overview" 2>/dev/null; do i=$((i+1)); [ $i -lt 100 ] || exit 1; sleep 3; done
+
+    call -X POST --data-binary @/provisioning/topology.json "$api/definitions" -o /dev/null
+    echo "provision: imported topology.json"
+    call -X PUT --data '{"configure":".*","write":".*","read":".*"}' "$api/permissions/{{ $vhost }}/$RABBITMQ_ADMIN_USER" -o /dev/null
+
+    {{- range $acl.applicationUsers }}
+    {{- $user := .name }}
+    printf '{"password":"%s","tags":""}' "$(json_string "${{ .passwordVariable }}")" | call -X PUT --data-binary @- "$api/users/{{ $user }}" -o /dev/null
+    call -X PUT --data '{{ .permissions | toJson }}' "$api/permissions/{{ $vhost }}/{{ $user }}" -o /dev/null
+    call -X DELETE "$api/topic-permissions/{{ $vhost }}/{{ $user }}" -o /dev/null 2>/dev/null || true
+    {{- range $exchange, $p := .topicPermissions }}
+    call -X PUT --data '{{ dict "exchange" $exchange "write" $p.write "read" $p.read | toJson }}' "$api/topic-permissions/{{ $vhost }}/{{ $user }}" -o /dev/null
+    {{- end }}
+    echo "provision: {{ $user }}"
+    {{- end }}
+
+    {{- range $acl.forbiddenUsers }}
+    call -X DELETE "$api/users/{{ . }}" -o /dev/null 2>/dev/null || true
+    {{- end }}
+    echo "provision: done"
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  # One Job per release revision, so every upgrade provisions again. Not a Helm hook: `helm --wait`
+  # runs post-install hooks only once everything is ready, and the services cannot be ready before
+  # their broker users exist. Services started earlier fail their broker check and are restarted.
+  name: rabbitmq-provisioning-r{{ .Release.Revision }}
+  labels:
+    {{- include "dcp.labels" . | nindent 4 }}
+spec:
+  backoffLimit: 4
+  activeDeadlineSeconds: 900
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rabbitmq-provisioning
+        {{- include "dcp.labels" . | nindent 8 }}
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 101
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: provision
+          image: {{ .Values.rabbitmq.provisioning.image }}
+          command: ["sh", "/provisioning/provision.sh"]
+          env:
+            - { name: RABBITMQ_ADMIN_USER, value: {{ .Values.rabbitmq.adminUser | quote }} }
+            - name: RABBITMQ_ADMIN_PASSWORD
+              {{- include "dcp.secretRef" (dict "root" . "key" "RABBITMQ_ADMIN_PASSWORD") | nindent 14 }}
+            {{- range $acl.applicationUsers }}
+            - name: {{ .passwordVariable }}
+              {{- include "dcp.secretRef" (dict "root" $ "key" .passwordVariable) | nindent 14 }}
+            {{- end }}
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { memory: 32Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: provisioning, mountPath: /provisioning, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: provisioning
+          configMap: { name: rabbitmq-provisioning }
+        - name: tmp
+          emptyDir: { medium: Memory, sizeLimit: 1Mi }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rabbitmq-provisioning
+  labels:
+    {{- include "dcp.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: rabbitmq-provisioning
+  policyTypes: ["Ingress", "Egress"]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
+    {{- if .Values.rabbitmq.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: rabbitmq
+      ports:
+        - { port: 15672, protocol: TCP }
+    {{- else }}
+    {{- with .Values.rabbitmq.provisioning.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- end }}

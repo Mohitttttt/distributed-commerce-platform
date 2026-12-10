@@ -1,0 +1,129 @@
+{{- if .Values.rabbitmq.enabled }}
+{{- $c := dict "root" . "name" "rabbitmq" "component" "broker" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rabbitmq-config
+  labels:
+    {{- include "dcp.componentLabels" $c | nindent 4 }}
+data:
+  rabbitmq.conf: |
+    {{- .Files.Get "files/rabbitmq.conf" | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rabbitmq
+  labels:
+    {{- include "dcp.componentLabels" $c | nindent 4 }}
+spec:
+  selector:
+    {{- include "dcp.selector" $c | nindent 4 }}
+  ports:
+    - { name: amqp, port: 5672, targetPort: amqp }
+    - { name: management, port: 15672, targetPort: management }
+---
+# Single node: a one-member quorum queue tolerates no node loss (PROJECT_SPEC.md §7.5). The node
+# name is rabbit@rabbitmq-0, stable across restarts, so its data directory is found again.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: rabbitmq
+  labels:
+    {{- include "dcp.componentLabels" $c | nindent 4 }}
+spec:
+  serviceName: rabbitmq
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "dcp.selector" $c | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "dcp.componentLabels" $c | nindent 8 }}
+      annotations:
+        checksum/config: {{ .Files.Get "files/rabbitmq.conf" | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: rabbitmq
+          image: {{ .Values.rabbitmq.image }}
+          env:
+            - { name: RABBITMQ_ADMIN_USER, value: {{ .Values.rabbitmq.adminUser | quote }} }
+            - name: RABBITMQ_ADMIN_PASSWORD
+              {{- include "dcp.secretRef" (dict "root" . "key" "RABBITMQ_ADMIN_PASSWORD") | nindent 14 }}
+          ports:
+            - { name: amqp, containerPort: 5672 }
+            - { name: management, containerPort: 15672 }
+          # TCP probes: a rabbitmq-diagnostics probe starts a CLI VM (~100 MB) on every run.
+          readinessProbe:
+            tcpSocket: { port: amqp }
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: { port: amqp }
+            initialDelaySeconds: 90
+            periodSeconds: 30
+            failureThreshold: 5
+          resources:
+            {{- toYaml .Values.rabbitmq.resources | nindent 12 }}
+          # Read-only image filesystem: writes go only to the data volume (Mnesia, Raft, the Erlang
+          # cookie in $HOME), the log directory and /tmp.
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/rabbitmq }
+            - { name: config, mountPath: /etc/rabbitmq/rabbitmq.conf, subPath: rabbitmq.conf, readOnly: true }
+            - { name: log, mountPath: /var/log/rabbitmq }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: config
+          configMap: { name: rabbitmq-config }
+        - name: log
+          emptyDir: { sizeLimit: 64Mi }
+        - name: tmp
+          emptyDir: { sizeLimit: 64Mi }
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.rabbitmq.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.rabbitmq.storage }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rabbitmq
+  labels:
+    {{- include "dcp.componentLabels" $c | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "dcp.selector" $c | nindent 6 }}
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        {{- include "dcp.peers" (dict "root" . "services" (list "identity-service" "catalog-service" "inventory-service" "order-service" "payment-service" "notification-service")) | nindent 8 }}
+      ports:
+        - { port: 5672, protocol: TCP }
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: rabbitmq-provisioning
+      ports:
+        - { port: 15672, protocol: TCP }
+  egress: []
+{{- end }}

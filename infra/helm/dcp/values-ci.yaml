@@ -1,0 +1,24 @@
+# CI smoke profile (ADR-0012): all seven services on a one-node kind cluster in a GitHub-hosted
+# runner (4 vCPU, 16 GB). values.yaml sizing, one replica each, images built in the job and loaded
+# into kind (tag "local"), and a generous startup budget because seven JVMs start at once.
+#
+#   infra/helm/kind-smoke.sh infra/helm/dcp/values-ci.yaml
+
+global:
+  imageTag: local
+
+x-ci: &ci
+  replicaCount: 1
+  probes:
+    startup:
+      path: /actuator/health/liveness
+      periodSeconds: 5
+      failureThreshold: 120
+
+identity-service: *ci
+catalog-service: *ci
+inventory-service: *ci
+payment-service: *ci
+order-service: *ci
+notification-service: *ci
+api-gateway: *ci

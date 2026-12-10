@@ -1,0 +1,113 @@
+# One Spring service. The umbrella chart (infra/helm/dcp) aliases this chart once per service and
+# sets fullnameOverride to the service name, so in-cluster DNS matches Compose
+# (http://identity-service:8081, ...).
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: dcp/service
+  # Defaults to global.imageTag when empty.
+  tag: ""
+  # Prefer a digest in production: image.digest wins over image.tag when set.
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# The container's HTTP port (server.port); the Service exposes the same port.
+port: 8080
+
+replicaCount: 1
+revisionHistoryLimit: 3
+
+# Plain configuration, rendered as container env (never secrets). Values are templates, so they
+# may use the umbrella's globals, e.g. "jdbc:postgresql://{{ .Values.global.postgres.host }}:5432/order_db".
+env: {}
+# Secret configuration: each entry becomes an env var read from a Secret key.
+#   - { name: ORDER_DB_PASSWORD, secret: dcp-secrets, key: ORDER_DB_PASSWORD }
+secretEnv: []
+# Files from Secrets, mounted read-only, e.g. the identity signing key.
+#   - { name: jwt-signing-key, secret: dcp-jwt-signing-key, mountPath: /run/secrets/jwt }
+secretFiles: []
+
+# The heap follows the memory limit; metaspace is bounded (identity/catalog need ~129 MB,
+# ADR-0010 §8).
+javaToolOptions: "-XX:MaxRAMPercentage=60 -XX:MaxMetaspaceSize=192m -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError"
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 384Mi
+  limits:
+    memory: 448Mi
+
+probes:
+  # Spring Boot's health groups (§10): readiness includes the database and the broker.
+  startup:
+    path: /actuator/health/liveness
+    periodSeconds: 5
+    failureThreshold: 60      # up to 5 minutes for a cold JVM on a small node
+  liveness:
+    path: /actuator/health/liveness
+    periodSeconds: 15
+    timeoutSeconds: 3
+    failureThreshold: 4
+  readiness:
+    path: /actuator/health/readiness
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+terminationGracePeriodSeconds: 40
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+serviceAccount:
+  create: true
+  # No service needs the Kubernetes API.
+  automountToken: false
+
+podAnnotations: {}
+podLabels: {}
+# Prometheus scrapes /actuator/prometheus through these pod annotations.
+metrics:
+  annotations: true
+
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 4
+  targetCPUUtilizationPercentage: 70
+
+networkPolicy:
+  enabled: true
+  # Pods (by app.kubernetes.io/name) allowed to connect to this service's port.
+  ingressFrom: []
+  # Raw extra ingress rules (an ingress controller's namespace, Prometheus, ...).
+  extraIngress: []
+  # In-namespace destinations: { app: <app.kubernetes.io/name>, port: <port> }. DNS is always allowed.
+  egressTo: []
+  # Raw extra egress rules (managed databases by CIDR, an OTLP endpoint, ...).
+  extraEgress: []
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+# Defaults to spreading replicas across nodes when replicaCount > 1.
+topologySpreadConstraints: []

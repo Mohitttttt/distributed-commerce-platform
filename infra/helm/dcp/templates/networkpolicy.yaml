@@ -1,0 +1,12 @@
+{{- if .Values.networkPolicy.defaultDeny }}
+# Namespace-wide default deny: anything not admitted by a component's own policy is dropped.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: dcp-default-deny
+  labels:
+    {{- include "dcp.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+{{- end }}

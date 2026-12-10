@@ -1,0 +1,140 @@
+# Production overlay (ADR-0012): helm upgrade --install dcp infra/helm/dcp -n dcp \
+#   -f infra/helm/dcp/values.yaml -f infra/helm/dcp/values-prod.yaml --set global.imageTag=<release>
+#
+# Data stores are managed services (PostgreSQL with point-in-time recovery, a 3-node RabbitMQ
+# cluster, Valkey), reached by host name; this chart deploys no stateful component. Secrets are
+# managed outside Helm (External Secrets / Sealed Secrets / a vault) under the same names.
+
+global:
+  # Images ghcr.io/mohitttttt/dcp/<service>; publishing them needs explicit approval (§15).
+  imageRegistry: ghcr.io/mohitttttt
+  imageTag: "0.1.0"                # set per release; prefer per-service image.digest
+  postgres:
+    host: dcp-postgres.prod.internal
+  rabbitmq:
+    host: dcp-rabbitmq.prod.internal
+  valkey:
+    host: dcp-valkey.prod.internal
+  tracing:
+    exportEnabled: true
+    otlpEndpoint: http://otel-collector.observability.svc:4318/v1/traces
+
+secrets:
+  create: false                    # dcp-secrets is provisioned by the secret manager
+
+postgres:
+  enabled: false
+valkey:
+  enabled: false
+rabbitmq:
+  enabled: false
+  provisioning:
+    # The broker cluster's management API (TLS terminated by the broker's ingress or a sidecar).
+    managementUrl: https://dcp-rabbitmq.prod.internal:15671
+    # Egress for the provisioning Job to the broker's management API.
+    extraEgress:
+      - to: [{ ipBlock: { cidr: 10.20.30.0/24 } }]
+        ports: [{ port: 15671, protocol: TCP }]
+
+# Quorum queues on a >= 3-node cluster (PROJECT_SPEC.md §7.5): same queues and policies as the
+# single node; topology.json's policies set no group size, so the broker's default
+# (quorum_cluster_size = 3, rabbitmq.conf on the cluster) replicates every queue to three nodes.
+
+ingress:
+  enabled: true
+  className: nginx
+  host: api.dcp.example.com
+  tlsSecretName: dcp-api-tls
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt
+    nginx.ingress.kubernetes.io/proxy-body-size: 1m
+
+# Egress from every service to the managed stores and the collector (CIDRs of the private subnets).
+x-data-egress: &data-egress
+  - to: [{ ipBlock: { cidr: 10.20.10.0/24 } }]   # PostgreSQL
+    ports: [{ port: 5432, protocol: TCP }]
+  - to: [{ ipBlock: { cidr: 10.20.30.0/24 } }]   # RabbitMQ
+    ports: [{ port: 5672, protocol: TCP }]
+  - to: [{ ipBlock: { cidr: 10.20.20.0/24 } }]   # Valkey
+    ports: [{ port: 6379, protocol: TCP }]
+  - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: observability } } }]
+    ports: [{ port: 4318, protocol: TCP }]
+# Prometheus (namespace observability) scrapes every service.
+x-scrape-ingress: &scrape-ingress
+  - from: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: observability } } }]
+
+x-service: &service
+  replicaCount: 2
+  autoscaling: { enabled: true, minReplicas: 2, maxReplicas: 6, targetCPUUtilizationPercentage: 70 }
+  podDisruptionBudget: { enabled: true, minAvailable: 1 }
+  resources:
+    requests: { cpu: 250m, memory: 640Mi }
+    limits: { memory: 768Mi }
+
+identity-service:
+  <<: *service
+  networkPolicy:
+    ingressFrom: [api-gateway, catalog-service, inventory-service, payment-service, order-service, notification-service]
+    extraIngress: *scrape-ingress
+    egressTo: []
+    extraEgress: *data-egress
+catalog-service:
+  <<: *service
+  networkPolicy:
+    ingressFrom: [api-gateway, order-service]
+    extraIngress: *scrape-ingress
+    egressTo: [{ app: identity-service, port: 8081 }]
+    extraEgress: *data-egress
+inventory-service:
+  <<: *service
+  networkPolicy:
+    ingressFrom: [api-gateway, order-service]
+    extraIngress: *scrape-ingress
+    egressTo: [{ app: identity-service, port: 8081 }]
+    extraEgress: *data-egress
+payment-service:
+  <<: *service
+  networkPolicy:
+    ingressFrom: [api-gateway, order-service]
+    extraIngress: *scrape-ingress
+    egressTo: [{ app: identity-service, port: 8081 }]
+    extraEgress: *data-egress
+order-service:
+  <<: *service
+  networkPolicy:
+    ingressFrom: [api-gateway]
+    extraIngress: *scrape-ingress
+    egressTo:
+      - { app: identity-service, port: 8081 }
+      - { app: catalog-service, port: 8082 }
+      - { app: inventory-service, port: 8083 }
+      - { app: payment-service, port: 8085 }
+    extraEgress: *data-egress
+notification-service:
+  <<: *service
+  env:
+    SMTP_HOST: smtp.prod.internal
+    SMTP_PORT: "587"
+  networkPolicy:
+    ingressFrom: [api-gateway]
+    extraIngress: *scrape-ingress
+    egressTo: [{ app: identity-service, port: 8081 }]
+    extraEgress: *data-egress
+api-gateway:
+  <<: *service
+  env:
+    GATEWAY_CORS_ALLOWED_ORIGINS: https://shop.dcp.example.com
+  networkPolicy:
+    # Only the ingress controller reaches the gateway, plus Prometheus.
+    extraIngress:
+      - from: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: ingress-nginx } } }]
+        ports: [{ port: 8080, protocol: TCP }]
+      - from: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: observability } } }]
+    egressTo:
+      - { app: identity-service, port: 8081 }
+      - { app: catalog-service, port: 8082 }
+      - { app: inventory-service, port: 8083 }
+      - { app: order-service, port: 8084 }
+      - { app: payment-service, port: 8085 }
+      - { app: notification-service, port: 8086 }
+    extraEgress: *data-egress

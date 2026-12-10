@@ -1,0 +1,342 @@
+# Distributed Commerce Platform: base values (ADR-0012).
+#
+# This file is the complete configuration of every component; it installs a self-contained
+# single-cluster deployment (services plus in-cluster PostgreSQL, RabbitMQ and Valkey).
+#   values-prod.yaml   production overlay: managed data stores, replicas, autoscaling, disruption
+#                      budgets, ingress with TLS, externally managed secrets, image digests
+#   values-local.yaml  trimmed smoke profile for a local kind cluster inside a 4 GB Docker VM
+#
+# Secrets never live in values files: they come from the Secret named in secrets.name, created
+# by this chart with random values (secrets.create) or managed outside Helm.
+
+global:
+  # Prefix for every service image (e.g. ghcr.io/<owner>); empty uses the local dcp/* images.
+  imageRegistry: ""
+  imageTag: local
+  postgres:
+    host: postgres
+    port: 5432
+  rabbitmq:
+    host: rabbitmq
+    port: 5672
+  valkey:
+    host: valkey
+    port: 6379
+  identity:
+    url: http://identity-service:8081
+  # kid of Identity's signing key (the key itself is the Secret named in jwt.secretName).
+  jwtKeyId: dcp-signing-key
+  tracing:
+    exportEnabled: false
+    otlpEndpoint: http://otel-collector:4318/v1/traces
+
+# ---- secrets ---------------------------------------------------------------------------------
+secrets:
+  # Name of the Secret holding every password and client secret below. The services' secretEnv
+  # entries reference it by this name.
+  name: dcp-secrets
+  # true: this chart creates it, generating any missing value once and keeping existing values
+  # across upgrades. false: it must exist (External Secrets, Sealed Secrets, a vault, ...).
+  create: true
+  keys:
+    - POSTGRES_SUPERUSER_PASSWORD
+    - IDENTITY_DB_PASSWORD
+    - CATALOG_DB_PASSWORD
+    - INVENTORY_DB_PASSWORD
+    - ORDER_DB_PASSWORD
+    - PAYMENT_DB_PASSWORD
+    - NOTIFICATION_DB_PASSWORD
+    - RABBITMQ_ADMIN_PASSWORD
+    - IDENTITY_RABBITMQ_PASSWORD
+    - CATALOG_RABBITMQ_PASSWORD
+    - INVENTORY_RABBITMQ_PASSWORD
+    - ORDER_RABBITMQ_PASSWORD
+    - PAYMENT_RABBITMQ_PASSWORD
+    - NOTIFICATION_RABBITMQ_PASSWORD
+    - VALKEY_PASSWORD
+    - ORDER_SERVICE_CLIENT_SECRET
+    - IDENTITY_BOOTSTRAP_ADMIN_PASSWORD
+
+# Identity's RSA signing key (PKCS#8 PEM, infra/scripts/generate-jwt-keys.sh), always created
+# outside the chart:  kubectl create secret generic dcp-jwt-signing-key --from-file=private.pem=<file>
+jwt:
+  secretName: dcp-jwt-signing-key
+
+# Database role names (not secret).
+databaseUsers:
+  identity: identity_svc
+  catalog: catalog_svc
+  inventory: inventory_svc
+  order: order_svc
+  payment: payment_svc
+  notification: notification_svc
+
+# ---- in-cluster data stores (single node; replace with managed services in production) -------
+postgres:
+  enabled: true
+  image: postgres:18.7-alpine3.24@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+  superuser: postgres
+  storage: 4Gi
+  storageClassName: ""
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 384Mi }
+  config:
+    shared_buffers: 96MB
+    effective_cache_size: 192MB
+    work_mem: 4MB
+    maintenance_work_mem: 32MB
+    max_connections: "50"
+    max_wal_size: 256MB
+
+rabbitmq:
+  enabled: true
+  image: rabbitmq:4.4.1-management-alpine@sha256:74a59d9520d8b80f11871ba942e8a63645050b6500b5b74c22475c91ac4ad089
+  adminUser: admin
+  storage: 4Gi
+  storageClassName: ""
+  resources:
+    requests: { cpu: 100m, memory: 384Mi }
+    limits: { memory: 512Mi }   # 320 MiB watermark + Raft WAL headroom (rabbitmq.conf, §13)
+  # Applies the topology and the access-control matrix through the management API after every
+  # install and upgrade (the equivalent of infra/docker/rabbitmq/provision.sh).
+  provisioning:
+    image: curlimages/curl:8.12.1@sha256:94e9e444bcba979c2ea12e27ae39bee4cd10bc7041a472c4727a558e213744e6
+    # Where the management API is (an external broker in production).
+    managementUrl: http://rabbitmq:15672
+
+valkey:
+  enabled: true
+  image: valkey/valkey:9.2.1-alpine3.24@sha256:89a978dab433c98ba6dfcd06cb94a8adb57ccc465306d35e4e03bd3ce5083b66
+  maxmemory: 40mb
+  resources:
+    requests: { cpu: 50m, memory: 48Mi }
+    limits: { memory: 64Mi }
+
+# ---- edge ------------------------------------------------------------------------------------
+ingress:
+  enabled: false
+  className: ""
+  host: dcp.example.com
+  annotations: {}
+  # TLS secret for the host (cert-manager or pre-created); HSTS is set by the gateway (§9).
+  tlsSecretName: ""
+
+networkPolicy:
+  # A namespace-wide default deny; every component then admits only what its own policy lists.
+  defaultDeny: true
+
+# ---- services --------------------------------------------------------------------------------
+# Common shape: see infra/helm/dcp-service/values.yaml. fullnameOverride keeps Compose's DNS names.
+
+identity-service:
+  enabled: true
+  fullnameOverride: identity-service
+  image: { repository: dcp/identity-service }
+  port: 8081
+  env:
+    IDENTITY_DB_URL: "jdbc:postgresql://{{ .Values.global.postgres.host }}:{{ .Values.global.postgres.port }}/identity_db"
+    IDENTITY_DB_USER: identity_svc
+    IDENTITY_RABBITMQ_USER: identity-service
+    RABBITMQ_HOST: "{{ .Values.global.rabbitmq.host }}"
+    RABBITMQ_PORT: "{{ .Values.global.rabbitmq.port }}"
+    VALKEY_HOST: "{{ .Values.global.valkey.host }}"
+    VALKEY_PORT: "{{ .Values.global.valkey.port }}"
+    IDENTITY_ISSUER: "{{ .Values.global.identity.url }}"
+    JWT_SIGNING_KEY_PATH: /run/secrets/jwt/private.pem
+    JWT_SIGNING_KEY_ID: "{{ .Values.global.jwtKeyId }}"
+    IDENTITY_BOOTSTRAP_ADMIN_EMAIL: admin@dcp.local
+    DCP_TRACING_EXPORT_ENABLED: "{{ .Values.global.tracing.exportEnabled }}"
+    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "{{ .Values.global.tracing.otlpEndpoint }}"
+  secretEnv:
+    - { name: IDENTITY_DB_PASSWORD, secret: dcp-secrets, key: IDENTITY_DB_PASSWORD }
+    - { name: IDENTITY_RABBITMQ_PASSWORD, secret: dcp-secrets, key: IDENTITY_RABBITMQ_PASSWORD }
+    - { name: VALKEY_PASSWORD, secret: dcp-secrets, key: VALKEY_PASSWORD }
+    - { name: ORDER_SERVICE_CLIENT_SECRET, secret: dcp-secrets, key: ORDER_SERVICE_CLIENT_SECRET }
+    - { name: IDENTITY_BOOTSTRAP_ADMIN_PASSWORD, secret: dcp-secrets, key: IDENTITY_BOOTSTRAP_ADMIN_PASSWORD }
+  secretFiles:
+    - { name: jwt-signing-key, secret: dcp-jwt-signing-key, mountPath: /run/secrets/jwt }
+  resources:
+    requests: { cpu: 100m, memory: 448Mi }
+    limits: { memory: 512Mi }
+  networkPolicy:
+    ingressFrom: [api-gateway, catalog-service, inventory-service, payment-service, order-service, notification-service]
+    egressTo:
+      - { app: postgres, port: 5432 }
+      - { app: rabbitmq, port: 5672 }
+      - { app: valkey, port: 6379 }
+
+catalog-service:
+  enabled: true
+  fullnameOverride: catalog-service
+  image: { repository: dcp/catalog-service }
+  port: 8082
+  env:
+    CATALOG_DB_URL: "jdbc:postgresql://{{ .Values.global.postgres.host }}:{{ .Values.global.postgres.port }}/catalog_db"
+    CATALOG_DB_USER: catalog_svc
+    CATALOG_RABBITMQ_USER: catalog-service
+    RABBITMQ_HOST: "{{ .Values.global.rabbitmq.host }}"
+    RABBITMQ_PORT: "{{ .Values.global.rabbitmq.port }}"
+    VALKEY_HOST: "{{ .Values.global.valkey.host }}"
+    VALKEY_PORT: "{{ .Values.global.valkey.port }}"
+    IDENTITY_ISSUER: "{{ .Values.global.identity.url }}"
+    IDENTITY_JWKS_URI: "{{ .Values.global.identity.url }}/.well-known/jwks.json"
+    DCP_TRACING_EXPORT_ENABLED: "{{ .Values.global.tracing.exportEnabled }}"
+    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "{{ .Values.global.tracing.otlpEndpoint }}"
+  secretEnv:
+    - { name: CATALOG_DB_PASSWORD, secret: dcp-secrets, key: CATALOG_DB_PASSWORD }
+    - { name: CATALOG_RABBITMQ_PASSWORD, secret: dcp-secrets, key: CATALOG_RABBITMQ_PASSWORD }
+    - { name: VALKEY_PASSWORD, secret: dcp-secrets, key: VALKEY_PASSWORD }
+  resources:
+    requests: { cpu: 100m, memory: 448Mi }
+    limits: { memory: 512Mi }
+  networkPolicy:
+    ingressFrom: [api-gateway, order-service]
+    egressTo:
+      - { app: postgres, port: 5432 }
+      - { app: rabbitmq, port: 5672 }
+      - { app: valkey, port: 6379 }
+      - { app: identity-service, port: 8081 }
+
+inventory-service:
+  enabled: true
+  fullnameOverride: inventory-service
+  image: { repository: dcp/inventory-service }
+  port: 8083
+  env:
+    INVENTORY_DB_URL: "jdbc:postgresql://{{ .Values.global.postgres.host }}:{{ .Values.global.postgres.port }}/inventory_db"
+    INVENTORY_DB_USER: inventory_svc
+    INVENTORY_RABBITMQ_USER: inventory-service
+    RABBITMQ_HOST: "{{ .Values.global.rabbitmq.host }}"
+    RABBITMQ_PORT: "{{ .Values.global.rabbitmq.port }}"
+    IDENTITY_ISSUER: "{{ .Values.global.identity.url }}"
+    IDENTITY_JWKS_URI: "{{ .Values.global.identity.url }}/.well-known/jwks.json"
+    DCP_TRACING_EXPORT_ENABLED: "{{ .Values.global.tracing.exportEnabled }}"
+    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "{{ .Values.global.tracing.otlpEndpoint }}"
+  secretEnv:
+    - { name: INVENTORY_DB_PASSWORD, secret: dcp-secrets, key: INVENTORY_DB_PASSWORD }
+    - { name: INVENTORY_RABBITMQ_PASSWORD, secret: dcp-secrets, key: INVENTORY_RABBITMQ_PASSWORD }
+  networkPolicy:
+    ingressFrom: [api-gateway, order-service]
+    egressTo:
+      - { app: postgres, port: 5432 }
+      - { app: rabbitmq, port: 5672 }
+      - { app: identity-service, port: 8081 }
+
+payment-service:
+  enabled: true
+  fullnameOverride: payment-service
+  image: { repository: dcp/payment-service }
+  port: 8085
+  env:
+    PAYMENT_DB_URL: "jdbc:postgresql://{{ .Values.global.postgres.host }}:{{ .Values.global.postgres.port }}/payment_db"
+    PAYMENT_DB_USER: payment_svc
+    PAYMENT_RABBITMQ_USER: payment-service
+    RABBITMQ_HOST: "{{ .Values.global.rabbitmq.host }}"
+    RABBITMQ_PORT: "{{ .Values.global.rabbitmq.port }}"
+    IDENTITY_ISSUER: "{{ .Values.global.identity.url }}"
+    IDENTITY_JWKS_URI: "{{ .Values.global.identity.url }}/.well-known/jwks.json"
+    DCP_TRACING_EXPORT_ENABLED: "{{ .Values.global.tracing.exportEnabled }}"
+    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "{{ .Values.global.tracing.otlpEndpoint }}"
+  secretEnv:
+    - { name: PAYMENT_DB_PASSWORD, secret: dcp-secrets, key: PAYMENT_DB_PASSWORD }
+    - { name: PAYMENT_RABBITMQ_PASSWORD, secret: dcp-secrets, key: PAYMENT_RABBITMQ_PASSWORD }
+  networkPolicy:
+    ingressFrom: [api-gateway, order-service]
+    egressTo:
+      - { app: postgres, port: 5432 }
+      - { app: rabbitmq, port: 5672 }
+      - { app: identity-service, port: 8081 }
+
+order-service:
+  enabled: true
+  fullnameOverride: order-service
+  image: { repository: dcp/order-service }
+  port: 8084
+  env:
+    ORDER_DB_URL: "jdbc:postgresql://{{ .Values.global.postgres.host }}:{{ .Values.global.postgres.port }}/order_db"
+    ORDER_DB_USER: order_svc
+    ORDER_RABBITMQ_USER: order-service
+    RABBITMQ_HOST: "{{ .Values.global.rabbitmq.host }}"
+    RABBITMQ_PORT: "{{ .Values.global.rabbitmq.port }}"
+    IDENTITY_ISSUER: "{{ .Values.global.identity.url }}"
+    IDENTITY_JWKS_URI: "{{ .Values.global.identity.url }}/.well-known/jwks.json"
+    IDENTITY_TOKEN_URI: "{{ .Values.global.identity.url }}/oauth2/token"
+    CATALOG_SERVICE_URL: http://catalog-service:8082
+    INVENTORY_SERVICE_URL: http://inventory-service:8083
+    PAYMENT_SERVICE_URL: http://payment-service:8085
+    DCP_TRACING_EXPORT_ENABLED: "{{ .Values.global.tracing.exportEnabled }}"
+    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "{{ .Values.global.tracing.otlpEndpoint }}"
+  secretEnv:
+    - { name: ORDER_DB_PASSWORD, secret: dcp-secrets, key: ORDER_DB_PASSWORD }
+    - { name: ORDER_RABBITMQ_PASSWORD, secret: dcp-secrets, key: ORDER_RABBITMQ_PASSWORD }
+    - { name: ORDER_SERVICE_CLIENT_SECRET, secret: dcp-secrets, key: ORDER_SERVICE_CLIENT_SECRET }
+  networkPolicy:
+    ingressFrom: [api-gateway]
+    egressTo:
+      - { app: postgres, port: 5432 }
+      - { app: rabbitmq, port: 5672 }
+      - { app: identity-service, port: 8081 }
+      - { app: catalog-service, port: 8082 }
+      - { app: inventory-service, port: 8083 }
+      - { app: payment-service, port: 8085 }
+
+notification-service:
+  enabled: true
+  fullnameOverride: notification-service
+  image: { repository: dcp/notification-service }
+  port: 8086
+  env:
+    NOTIFICATION_DB_URL: "jdbc:postgresql://{{ .Values.global.postgres.host }}:{{ .Values.global.postgres.port }}/notification_db"
+    NOTIFICATION_DB_USER: notification_svc
+    NOTIFICATION_RABBITMQ_USER: notification-service
+    RABBITMQ_HOST: "{{ .Values.global.rabbitmq.host }}"
+    RABBITMQ_PORT: "{{ .Values.global.rabbitmq.port }}"
+    IDENTITY_ISSUER: "{{ .Values.global.identity.url }}"
+    IDENTITY_JWKS_URI: "{{ .Values.global.identity.url }}/.well-known/jwks.json"
+    DCP_TRACING_EXPORT_ENABLED: "{{ .Values.global.tracing.exportEnabled }}"
+    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "{{ .Values.global.tracing.otlpEndpoint }}"
+  secretEnv:
+    - { name: NOTIFICATION_DB_PASSWORD, secret: dcp-secrets, key: NOTIFICATION_DB_PASSWORD }
+    - { name: NOTIFICATION_RABBITMQ_PASSWORD, secret: dcp-secrets, key: NOTIFICATION_RABBITMQ_PASSWORD }
+  networkPolicy:
+    ingressFrom: [api-gateway]
+    egressTo:
+      - { app: postgres, port: 5432 }
+      - { app: rabbitmq, port: 5672 }
+      - { app: identity-service, port: 8081 }
+
+api-gateway:
+  enabled: true
+  fullnameOverride: api-gateway
+  image: { repository: dcp/api-gateway }
+  port: 8080
+  env:
+    VALKEY_HOST: "{{ .Values.global.valkey.host }}"
+    VALKEY_PORT: "{{ .Values.global.valkey.port }}"
+    IDENTITY_ISSUER: "{{ .Values.global.identity.url }}"
+    IDENTITY_JWKS_URI: "{{ .Values.global.identity.url }}/.well-known/jwks.json"
+    IDENTITY_SERVICE_URL: "{{ .Values.global.identity.url }}"
+    CATALOG_SERVICE_URL: http://catalog-service:8082
+    INVENTORY_SERVICE_URL: http://inventory-service:8083
+    ORDER_SERVICE_URL: http://order-service:8084
+    PAYMENT_SERVICE_URL: http://payment-service:8085
+    NOTIFICATION_SERVICE_URL: http://notification-service:8086
+    GATEWAY_CORS_ALLOWED_ORIGINS: ""
+    DCP_TRACING_EXPORT_ENABLED: "{{ .Values.global.tracing.exportEnabled }}"
+    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "{{ .Values.global.tracing.otlpEndpoint }}"
+  secretEnv:
+    - { name: VALKEY_PASSWORD, secret: dcp-secrets, key: VALKEY_PASSWORD }
+  networkPolicy:
+    # The system's only entry point: open to the ingress controller (restricted in values-prod).
+    extraIngress:
+      - ports:
+          - { port: 8080, protocol: TCP }
+    egressTo:
+      - { app: valkey, port: 6379 }
+      - { app: identity-service, port: 8081 }
+      - { app: catalog-service, port: 8082 }
+      - { app: inventory-service, port: 8083 }
+      - { app: order-service, port: 8084 }
+      - { app: payment-service, port: 8085 }
+      - { app: notification-service, port: 8086 }

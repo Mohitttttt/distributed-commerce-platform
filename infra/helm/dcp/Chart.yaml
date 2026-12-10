@@ -1,0 +1,18 @@
+apiVersion: v2
+name: dcp
+description: >-
+  Distributed Commerce Platform umbrella chart: the seven Spring services (each an alias of
+  dcp-service), and for single-cluster installs PostgreSQL, RabbitMQ and Valkey
+  (PROJECT_SPEC.md §16 Phase 10, ADR-0012).
+type: application
+version: 0.1.0
+appVersion: "0.1.0-SNAPSHOT"
+kubeVersion: ">=1.29.0-0"
+dependencies:
+  - { name: dcp-service, version: 0.1.0, repository: "file://../dcp-service", alias: identity-service, condition: identity-service.enabled }
+  - { name: dcp-service, version: 0.1.0, repository: "file://../dcp-service", alias: catalog-service, condition: catalog-service.enabled }
+  - { name: dcp-service, version: 0.1.0, repository: "file://../dcp-service", alias: inventory-service, condition: inventory-service.enabled }
+  - { name: dcp-service, version: 0.1.0, repository: "file://../dcp-service", alias: payment-service, condition: payment-service.enabled }
+  - { name: dcp-service, version: 0.1.0, repository: "file://../dcp-service", alias: order-service, condition: order-service.enabled }
+  - { name: dcp-service, version: 0.1.0, repository: "file://../dcp-service", alias: notification-service, condition: notification-service.enabled }
+  - { name: dcp-service, version: 0.1.0, repository: "file://../dcp-service", alias: api-gateway, condition: api-gateway.enabled }

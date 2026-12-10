@@ -4,7 +4,7 @@ A Java 21 / Spring Boot microservices platform for placing, cancelling and refun
 **orchestrated sagas**, a **transactional outbox**, and **RabbitMQ quorum queues** with
 broker-managed retry, designed to run entirely on one **8 GB laptop** (Docker capped at 4 GB).
 
-> **Status: Phases 0–9 complete.** Phase 0: infrastructure, messaging topology and broker
+> **Status: Phases 0–10 complete.** Phase 0: infrastructure, messaging topology and broker
 > security, verified. Phase 1: the Identity service, the API gateway and service-to-service
 > security. Phase 2: the Catalog service with a Valkey cache and the shared transactional
 > outbox relay, publishing product events to RabbitMQ under its own broker identity. Phase 3: the
@@ -25,9 +25,9 @@ broker-managed retry, designed to run entirely on one **8 GB laptop** (Docker ca
 > dashboards and 14 Prometheus rules complete it. Phase 8: resilience hardening. It adds a DLQ
 > replay tool, seven runbooks, a failure-coverage map, and an end-to-end suite that kills services
 > mid-saga. Phase 9: CI/CD on GitHub Actions: tests with coverage, Trivy scans, non-root images,
-> and E2E on Compose. Every phase is tested against real PostgreSQL,
-> Valkey and RabbitMQ. [`PROJECT_SPEC.md`](PROJECT_SPEC.md) §16 lists the remaining phase
-> (Kubernetes).
+> and E2E on Compose. Phase 10: Kubernetes. Helm charts with NetworkPolicies, generated secrets
+> and broker provisioning, smoke-tested on kind. Every phase is tested against real PostgreSQL,
+> Valkey and RabbitMQ.
 
 ## Architecture
 
@@ -294,12 +294,44 @@ registry, and its only credential is the read-only `GITHUB_TOKEN`
 | Job | Runs on | Checks |
 |---|---|---|
 | `verify` | PRs and pushes | every unit and Testcontainers test, JaCoCo coverage report |
-| `scan` | PRs and pushes | Trivy: misconfigurations (Dockerfile, workflows) and committed secrets |
+| `scan` | PRs and pushes | Trivy: misconfigurations (Dockerfile, Helm, workflows) and committed secrets |
 | `images` | PRs and pushes | builds the seven images from one Dockerfile (JRE only, uid 10001, layered), verifies they are non-root, and scans each for dependency and OS CVEs |
+| `helm` | PRs and pushes | chart copies in sync with Compose, `helm lint --strict` and render of every profile |
+| `kind` | `main` | all seven services on an ephemeral kind cluster, smoke-tested |
 | `e2e` | `main` | the full stack in Compose and the E2E suite, including the kill and restart scenarios |
 
 The ephemeral credentials come from `infra/ci/make-env.sh`: random passwords and a throwaway JWT
 key, created per job. Every action is pinned to a commit SHA.
+
+## Kubernetes and Helm (Phase 10)
+
+`infra/helm/dcp-service` is one service chart, aliased seven times by the umbrella chart
+`infra/helm/dcp` ([ADR-0012](docs/adr/0012-kubernetes-helm-charts.md)). Each service gets:
+
+- a Deployment with liveness, readiness and startup probes;
+- non-root, read-only containers with all capabilities dropped and seccomp on;
+- resources sized for each JVM;
+- an optional HPA and PDB.
+
+The umbrella chart adds the in-cluster stores, a namespace-wide default-deny NetworkPolicy with
+explicit edges per component, and generated secrets that persist across upgrades. A per-revision
+Job provisions RabbitMQ users and topology from the same files Compose uses.
+
+| Profile | Use |
+|---|---|
+| `values.yaml` | everything in one cluster |
+| `values-prod.yaml` | managed PostgreSQL, a 3-node RabbitMQ cluster and Valkey; 2–6 replicas with HPA and PDB; TLS ingress; external secrets; CIDR egress |
+| `values-ci.yaml` | all seven services on a CI kind cluster |
+| `values-local.yaml` | laptop smoke (stores, Identity, gateway) within a ~2.3 GiB Docker VM |
+
+```bash
+KIND_NODE_MEMORY=2000m infra/helm/kind-smoke.sh            # laptop: creates kind, installs, tests, deletes
+infra/helm/kind-smoke.sh infra/helm/dcp/values-ci.yaml       # all seven services (16 GB machine)
+```
+
+The smoke test registers a user, logs in as the administrator, and checks JWT validation at the
+gateway. It confirms Identity's outbox drains through the provisioned broker user, and that a
+NetworkPolicy blocks the gateway from PostgreSQL.
 
 ## Demo
 
@@ -390,6 +422,7 @@ services/   api-gateway, identity, catalog, inventory, order, payment, notificat
 infra/docker/   Compose stack, Postgres init, RabbitMQ conf/topology/ACL/provisioning,
                 observability/ (collector, Jaeger, Prometheus rules, Grafana provisioning)
 infra/docker/service/  the one Dockerfile for every service
+infra/helm/     service chart, umbrella chart and values profiles, kind smoke test
 infra/ci/       ephemeral CI secrets; .github/workflows/ci.yml: the pipeline
 infra/scripts/  JWT signing-key generation (keys are written outside the repository)
 e2e-tests/      end-to-end suite through the gateway (-Pe2e) and service-control scripts
@@ -411,7 +444,8 @@ docs/runbooks/  operations; docs/failure-coverage.md: failure cases mapped to te
   [ADR-0008](docs/adr/0008-payment-reconciliation-and-property-tests.md) payment and reconciliation,
   [ADR-0009](docs/adr/0009-notification-delivery-retry-and-recipients.md) notification delivery,
   [ADR-0010](docs/adr/0010-observability-tracing-metrics-and-alerting.md) observability,
-  [ADR-0011](docs/adr/0011-ci-pipeline-and-container-images.md) CI and images
+  [ADR-0011](docs/adr/0011-ci-pipeline-and-container-images.md) CI and images,
+  [ADR-0012](docs/adr/0012-kubernetes-helm-charts.md) Kubernetes and Helm
 - [`docs/events.md`](docs/events.md): message catalogue
 - [`docs/runbooks/`](docs/runbooks/): DLQ replay, reconciliation and operator actions, outbox
   backlog, key and secret rotation, generation-fence recovery, stuck sagas, database recovery

@@ -1,0 +1,66 @@
+# Local smoke profile for a one-node kind cluster inside a small Docker VM (ADR-0012):
+#   infra/helm/kind-smoke.sh
+# Trimmed to the data stores plus identity and the gateway: enough to prove images, probes,
+# secrets, broker provisioning (Identity's outbox publishes UserRegistered with its own broker
+# user), NetworkPolicies and the gateway's JWT validation and routing. Run with
+# KIND_NODE_MEMORY=2000m on a ~2.3 GiB Docker VM: at 1600m the API server stalled under the
+# kube-system pods plus this profile (verified 2026-12-10). With more memory, enable
+# catalog-service too (the smoke then creates and reads a product). The full seven-service stack
+# runs in CI's kind job (values.yaml) and in Compose.
+
+global:
+  imageTag: local
+
+postgres:
+  storage: 1Gi
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { memory: 256Mi }
+  config:
+    shared_buffers: 32MB
+    effective_cache_size: 96MB
+    work_mem: 2MB
+    maintenance_work_mem: 16MB
+    max_connections: "30"
+    max_wal_size: 128MB
+
+rabbitmq:
+  storage: 1Gi
+  resources:
+    requests: { cpu: 50m, memory: 256Mi }
+    limits: { memory: 448Mi }
+
+valkey:
+  resources:
+    requests: { cpu: 10m, memory: 32Mi }
+    limits: { memory: 64Mi }
+
+x-small: &small
+  replicaCount: 1
+  javaToolOptions: "-Xmx160m -XX:MaxMetaspaceSize=160m -XX:ReservedCodeCacheSize=48m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss512k -XX:+ExitOnOutOfMemoryError"
+  resources:
+    requests: { cpu: 50m, memory: 320Mi }
+    limits: { memory: 400Mi }
+  probes:
+    startup:
+      path: /actuator/health/liveness
+      periodSeconds: 5
+      failureThreshold: 120     # a cold JVM on a shared laptop CPU
+
+identity-service:
+  <<: *small
+  env:
+    IDENTITY_BOOTSTRAP_ADMIN_EMAIL: admin@dcp.local
+catalog-service:
+  <<: *small
+  enabled: false
+api-gateway:
+  <<: *small
+inventory-service:
+  enabled: false
+payment-service:
+  enabled: false
+order-service:
+  enabled: false
+notification-service:
+  enabled: false

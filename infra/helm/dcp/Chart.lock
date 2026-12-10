@@ -1,0 +1,24 @@
+dependencies:
+- name: dcp-service
+  repository: file://../dcp-service
+  version: 0.1.0
+- name: dcp-service
+  repository: file://../dcp-service
+  version: 0.1.0
+- name: dcp-service
+  repository: file://../dcp-service
+  version: 0.1.0
+- name: dcp-service
+  repository: file://../dcp-service
+  version: 0.1.0
+- name: dcp-service
+  repository: file://../dcp-service
+  version: 0.1.0
+- name: dcp-service
+  repository: file://../dcp-service
+  version: 0.1.0
+- name: dcp-service
+  repository: file://../dcp-service
+  version: 0.1.0
+digest: sha256:fb7385f845e20fbe785256271de93f5edfefa09aa2d7413777bae7eb87796880
+generated: "2026-12-08T20:00:41.4307305+05:30"

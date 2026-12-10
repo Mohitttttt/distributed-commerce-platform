@@ -57,8 +57,10 @@ pinned to a full commit SHA with the version in a comment.
 | Job | When | What |
 |---|---|---|
 | `verify` | always | `./mvnw -Pcoverage verify`: unit and Testcontainers ITs, JaCoCo report; reports uploaded for 7 days |
-| `scan` | always | Trivy filesystem scan for misconfigurations (Dockerfile, workflows) and committed secrets; fails on HIGH/CRITICAL |
+| `scan` | always | Trivy filesystem scan for misconfigurations (Dockerfile, Helm, workflows) and committed secrets; fails on HIGH/CRITICAL |
 | `images` | always | builds the seven images (never pushed), checks the non-root user, and scans every image with one pinned Trivy (each carries a different dependency set) |
+| `helm` | always | chart sync check, `helm lint --strict` and render of every values profile (ADR-0012) |
+| `kind` | push / manual | all seven services on an ephemeral kind cluster, smoke-tested (ADR-0012) |
 | `e2e` | push / manual | Compose infrastructure plus the `services` profile, then the `-Pe2e` suite through the gateway, including the kill-and-restart scenarios |
 
 Secrets in CI are ephemeral. `infra/ci/make-env.sh` writes `infra/docker/.env`, replacing every
@@ -68,14 +70,14 @@ of it lives only for the job. No repository or organisation secrets are used.
 ### 4. No registry publishing
 
 Images are built and scanned but never pushed. GHCR publishing (§15, optional) stays disabled until
-someone checks its current pricing and limits and approves it. Enabling it later needs only a
-push step to `ghcr.io/<owner>` and `packages: write` on that job.
+someone checks its current pricing and limits and approves it. `values-prod.yaml` already names
+`ghcr.io/<owner>` images, so enabling it later needs only a push step and `packages: write`.
 
 ## Consequences
 
 - The pipeline uses only free GitHub-hosted runners for a public repository.
 - A PR gets build, test, coverage, scans, images and chart checks in about 15 minutes. The heavier
-  runtime proof (E2E) runs on `main`, so a PR can merge before they run. A failure there
+  runtime proofs (kind, E2E) run on `main`, so a PR can merge before they run. A failure there
   shows on the commit and blocks nothing automatically; it is fixed forward.
 - The coverage profile adds one JaCoCo agent per test JVM. The report is published but no
   threshold is enforced. A threshold would need an agreed baseline first.

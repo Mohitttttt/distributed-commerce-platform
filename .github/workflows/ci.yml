@@ -4,6 +4,9 @@
 #   verify  every PR and push: unit + Testcontainers ITs with JaCoCo coverage
 #   scan    every PR and push: misconfiguration and secret scan of the repository (Trivy)
 #   images  every PR and push: the seven service images built locally and each scanned, never pushed
+#   helm    every PR and push: chart sync check, helm lint --strict and render of every values profile
+#   kind    push to main and manual runs: all seven services installed on an ephemeral kind cluster
+#           and smoke-tested through the gateway (ADR-0012)
 #   e2e     push to main and manual runs: the full stack in Compose and the E2E suite through
 #           the gateway, including the kill-and-restart scenarios (R4)
 name: CI
@@ -59,7 +62,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Misconfigurations (Dockerfile, workflows) and committed secrets. Dependency CVEs are
+      # Misconfigurations (Dockerfile, Helm, workflows) and committed secrets. Dependency CVEs are
       # gated in the images job, which scans every runtime jar of all seven images: a filesystem
       # scan of the poms would resolve each BOM from Maven Central and fail on rate limits (429).
       - name: Misconfigurations and secrets
@@ -116,6 +119,53 @@ jobs:
             echo "::endgroup::"
           done
           exit $failed
+
+  helm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.3
+      - name: Chart files match their Compose sources
+        run: infra/helm/sync-files.sh --check
+      - name: Lint and render every profile
+        run: |
+          helm dependency build infra/helm/dcp
+          for values in values.yaml values-local.yaml values-ci.yaml values-prod.yaml; do
+            helm lint --strict infra/helm/dcp -f "infra/helm/dcp/$values"
+            helm template dcp infra/helm/dcp -f "infra/helm/dcp/$values" > /dev/null
+          done
+          helm lint --strict infra/helm/dcp-service --set image.tag=ci
+
+  kind:
+    if: github.event_name != 'pull_request'
+    needs: [helm, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.3
+      - name: Install kind and kubectl (no cluster yet; the smoke script creates it)
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          install_only: true
+      - name: Package services
+        run: ./mvnw package -DskipTests
+      - name: Smoke test on kind (all seven services)
+        run: infra/helm/kind-smoke.sh infra/helm/dcp/values-ci.yaml
 
   e2e:
     if: github.event_name != 'pull_request'

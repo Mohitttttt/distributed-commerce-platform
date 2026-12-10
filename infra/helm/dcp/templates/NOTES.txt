@@ -1,0 +1,12 @@
+Distributed Commerce Platform {{ .Chart.AppVersion }} in namespace {{ .Release.Namespace }}.
+
+The API gateway is the only entry point:
+{{- if .Values.ingress.enabled }}
+  https://{{ .Values.ingress.host }}/api/v1/...
+{{- else }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/api-gateway 8080:8080
+  curl http://localhost:8080/api/v1/products
+{{- end }}
+
+Wait for readiness:  kubectl -n {{ .Release.Namespace }} wait --for=condition=Available deploy --all --timeout=10m
+Runbooks: docs/runbooks/ in the repository.

@@ -1,0 +1,7 @@
+apiVersion: v2
+name: dcp-service
+description: One Spring service of the Distributed Commerce Platform (PROJECT_SPEC.md §16 Phase 10, ADR-0012).
+type: application
+version: 0.1.0
+appVersion: "0.1.0-SNAPSHOT"
+kubeVersion: ">=1.29.0-0"

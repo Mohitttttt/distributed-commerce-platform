@@ -1,0 +1,433 @@
+{
+  "vhosts": [
+    {
+      "name": "dcp"
+    }
+  ],
+  "exchanges": [
+    {
+      "name": "commerce.commands",
+      "vhost": "dcp",
+      "type": "topic",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    },
+    {
+      "name": "commerce.replies",
+      "vhost": "dcp",
+      "type": "topic",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    },
+    {
+      "name": "commerce.events",
+      "vhost": "dcp",
+      "type": "topic",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    },
+    {
+      "name": "commerce.dlx",
+      "vhost": "dcp",
+      "type": "topic",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    }
+  ],
+  "queues": [
+    {
+      "name": "inventory.commands.q",
+      "vhost": "dcp",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum"
+      }
+    },
+    {
+      "name": "inventory.commands.q.dlq",
+      "vhost": "dcp",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum"
+      }
+    },
+    {
+      "name": "payment.commands.q",
+      "vhost": "dcp",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum"
+      }
+    },
+    {
+      "name": "payment.commands.q.dlq",
+      "vhost": "dcp",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum"
+      }
+    },
+    {
+      "name": "order.replies.q",
+      "vhost": "dcp",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum"
+      }
+    },
+    {
+      "name": "order.replies.q.dlq",
+      "vhost": "dcp",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum"
+      }
+    },
+    {
+      "name": "inventory.events.q",
+      "vhost": "dcp",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum"
+      }
+    },
+    {
+      "name": "inventory.events.q.dlq",
+      "vhost": "dcp",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum"
+      }
+    },
+    {
+      "name": "notification.events.q",
+      "vhost": "dcp",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum"
+      }
+    },
+    {
+      "name": "notification.events.q.dlq",
+      "vhost": "dcp",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum"
+      }
+    }
+  ],
+  "bindings": [
+    {
+      "source": "commerce.commands",
+      "vhost": "dcp",
+      "destination": "inventory.commands.q",
+      "destination_type": "queue",
+      "routing_key": "inventory.reserve",
+      "arguments": {}
+    },
+    {
+      "source": "commerce.commands",
+      "vhost": "dcp",
+      "destination": "inventory.commands.q",
+      "destination_type": "queue",
+      "routing_key": "inventory.commit",
+      "arguments": {}
+    },
+    {
+      "source": "commerce.commands",
+      "vhost": "dcp",
+      "destination": "inventory.commands.q",
+      "destination_type": "queue",
+      "routing_key": "inventory.release",
+      "arguments": {}
+    },
+    {
+      "source": "commerce.commands",
+      "vhost": "dcp",
+      "destination": "inventory.commands.q",
+      "destination_type": "queue",
+      "routing_key": "inventory.restock",
+      "arguments": {}
+    },
+    {
+      "source": "commerce.commands",
+      "vhost": "dcp",
+      "destination": "inventory.commands.q",
+      "destination_type": "queue",
+      "routing_key": "inventory.fence",
+      "arguments": {}
+    },
+    {
+      "source": "commerce.dlx",
+      "vhost": "dcp",
+      "destination": "inventory.commands.q.dlq",
+      "destination_type": "queue",
+      "routing_key": "inventory.commands.q.dlq",
+      "arguments": {}
+    },
+    {
+      "source": "commerce.commands",
+      "vhost": "dcp",
+      "destination": "payment.commands.q",
+      "destination_type": "queue",
+      "routing_key": "payment.authorize",
+      "arguments": {}
+    },
+    {
+      "source": "commerce.commands",
+      "vhost": "dcp",
+      "destination": "payment.commands.q",
+      "destination_type": "queue",
+      "routing_key": "payment.capture",
+      "arguments": {}
+    },
+    {
+      "source": "commerce.commands",
+      "vhost": "dcp",
+      "destination": "payment.commands.q",
+      "destination_type": "queue",
+      "routing_key": "payment.void",
+      "arguments": {}
+    },
+    {
+      "source": "commerce.commands",
+      "vhost": "dcp",
+      "destination": "payment.commands.q",
+      "destination_type": "queue",
+      "routing_key": "payment.refund",
+      "arguments": {}
+    },
+    {
+      "source": "commerce.commands",
+      "vhost": "dcp",
+      "destination": "payment.commands.q",
+      "destination_type": "queue",
+      "routing_key": "payment.fence",
+      "arguments": {}
+    },
+    {
+      "source": "commerce.dlx",
+      "vhost": "dcp",
+      "destination": "payment.commands.q.dlq",
+      "destination_type": "queue",
+      "routing_key": "payment.commands.q.dlq",
+      "arguments": {}
+    },
+    {
+      "source": "commerce.replies",
+      "vhost": "dcp",
+      "destination": "order.replies.q",
+      "destination_type": "queue",
+      "routing_key": "order.*",
+      "arguments": {}
+    },
+    {
+      "source": "commerce.dlx",
+      "vhost": "dcp",
+      "destination": "order.replies.q.dlq",
+      "destination_type": "queue",
+      "routing_key": "order.replies.q.dlq",
+      "arguments": {}
+    },
+    {
+      "source": "commerce.events",
+      "vhost": "dcp",
+      "destination": "inventory.events.q",
+      "destination_type": "queue",
+      "routing_key": "catalog.product-created",
+      "arguments": {}
+    },
+    {
+      "source": "commerce.dlx",
+      "vhost": "dcp",
+      "destination": "inventory.events.q.dlq",
+      "destination_type": "queue",
+      "routing_key": "inventory.events.q.dlq",
+      "arguments": {}
+    },
+    {
+      "source": "commerce.events",
+      "vhost": "dcp",
+      "destination": "notification.events.q",
+      "destination_type": "queue",
+      "routing_key": "order.confirmed",
+      "arguments": {}
+    },
+    {
+      "source": "commerce.events",
+      "vhost": "dcp",
+      "destination": "notification.events.q",
+      "destination_type": "queue",
+      "routing_key": "order.rejected",
+      "arguments": {}
+    },
+    {
+      "source": "commerce.events",
+      "vhost": "dcp",
+      "destination": "notification.events.q",
+      "destination_type": "queue",
+      "routing_key": "order.cancelled",
+      "arguments": {}
+    },
+    {
+      "source": "commerce.events",
+      "vhost": "dcp",
+      "destination": "notification.events.q",
+      "destination_type": "queue",
+      "routing_key": "order.refunded",
+      "arguments": {}
+    },
+    {
+      "source": "commerce.events",
+      "vhost": "dcp",
+      "destination": "notification.events.q",
+      "destination_type": "queue",
+      "routing_key": "order.reconciliation-required",
+      "arguments": {}
+    },
+    {
+      "source": "commerce.events",
+      "vhost": "dcp",
+      "destination": "notification.events.q",
+      "destination_type": "queue",
+      "routing_key": "identity.user-registered",
+      "arguments": {}
+    },
+    {
+      "source": "commerce.dlx",
+      "vhost": "dcp",
+      "destination": "notification.events.q.dlq",
+      "destination_type": "queue",
+      "routing_key": "notification.events.q.dlq",
+      "arguments": {}
+    }
+  ],
+  "policies": [
+    {
+      "vhost": "dcp",
+      "name": "dcp-main-inventory-commands",
+      "pattern": "^inventory\\.commands\\.q$",
+      "apply-to": "queues",
+      "priority": 10,
+      "definition": {
+        "dead-letter-exchange": "commerce.dlx",
+        "dead-letter-routing-key": "inventory.commands.q.dlq",
+        "dead-letter-strategy": "at-least-once",
+        "overflow": "reject-publish",
+        "max-length": 20000,
+        "max-length-bytes": 33554432,
+        "delivery-limit": 4,
+        "delayed-retry-type": "all",
+        "delayed-retry-min": 2000,
+        "delayed-retry-max": 8000
+      }
+    },
+    {
+      "vhost": "dcp",
+      "name": "dcp-main-payment-commands",
+      "pattern": "^payment\\.commands\\.q$",
+      "apply-to": "queues",
+      "priority": 10,
+      "definition": {
+        "dead-letter-exchange": "commerce.dlx",
+        "dead-letter-routing-key": "payment.commands.q.dlq",
+        "dead-letter-strategy": "at-least-once",
+        "overflow": "reject-publish",
+        "max-length": 20000,
+        "max-length-bytes": 33554432,
+        "delivery-limit": 4,
+        "delayed-retry-type": "all",
+        "delayed-retry-min": 2000,
+        "delayed-retry-max": 8000
+      }
+    },
+    {
+      "vhost": "dcp",
+      "name": "dcp-main-order-replies",
+      "pattern": "^order\\.replies\\.q$",
+      "apply-to": "queues",
+      "priority": 10,
+      "definition": {
+        "dead-letter-exchange": "commerce.dlx",
+        "dead-letter-routing-key": "order.replies.q.dlq",
+        "dead-letter-strategy": "at-least-once",
+        "overflow": "reject-publish",
+        "max-length": 20000,
+        "max-length-bytes": 33554432,
+        "delivery-limit": 4,
+        "delayed-retry-type": "all",
+        "delayed-retry-min": 2000,
+        "delayed-retry-max": 8000
+      }
+    },
+    {
+      "vhost": "dcp",
+      "name": "dcp-main-inventory-events",
+      "pattern": "^inventory\\.events\\.q$",
+      "apply-to": "queues",
+      "priority": 10,
+      "definition": {
+        "dead-letter-exchange": "commerce.dlx",
+        "dead-letter-routing-key": "inventory.events.q.dlq",
+        "dead-letter-strategy": "at-least-once",
+        "overflow": "reject-publish",
+        "max-length": 20000,
+        "max-length-bytes": 33554432,
+        "delivery-limit": 4,
+        "delayed-retry-type": "all",
+        "delayed-retry-min": 2000,
+        "delayed-retry-max": 8000
+      }
+    },
+    {
+      "vhost": "dcp",
+      "name": "dcp-main-notification-events",
+      "pattern": "^notification\\.events\\.q$",
+      "apply-to": "queues",
+      "priority": 10,
+      "definition": {
+        "dead-letter-exchange": "commerce.dlx",
+        "dead-letter-routing-key": "notification.events.q.dlq",
+        "dead-letter-strategy": "at-least-once",
+        "overflow": "reject-publish",
+        "max-length": 20000,
+        "max-length-bytes": 33554432,
+        "delivery-limit": 4,
+        "delayed-retry-type": "all",
+        "delayed-retry-min": 2000,
+        "delayed-retry-max": 8000
+      }
+    },
+    {
+      "vhost": "dcp",
+      "name": "dcp-dead-letter-queues",
+      "pattern": "^(inventory\\.commands|payment\\.commands|order\\.replies|inventory\\.events|notification\\.events)\\.q\\.dlq$",
+      "apply-to": "queues",
+      "priority": 10,
+      "definition": {
+        "overflow": "reject-publish",
+        "max-length": 10000,
+        "max-length-bytes": 16777216,
+        "delivery-limit": -1
+      }
+    }
+  ]
+}
