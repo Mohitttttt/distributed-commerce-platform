@@ -1,0 +1,53 @@
+# Prometheus (PROJECT_SPEC.md §10, §13): scrapes the services' /actuator/prometheus, RabbitMQ's
+# per-queue metrics, the OTel Collector and itself. Retention is short (2 days) and in the
+# container's filesystem: removing the container discards it.
+#
+# Services run on the host (from the IDE or `java -jar`) and are reached via host.docker.internal;
+# a service that is not running shows as `up == 0` and raises ServiceDown.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/rules.yml
+
+scrape_configs:
+  - job_name: dcp-services
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["host.docker.internal:8080"]
+        labels: {application: api-gateway}
+      - targets: ["host.docker.internal:8081"]
+        labels: {application: identity-service}
+      - targets: ["host.docker.internal:8082"]
+        labels: {application: catalog-service}
+      - targets: ["host.docker.internal:8083"]
+        labels: {application: inventory-service}
+      - targets: ["host.docker.internal:8084"]
+        labels: {application: order-service}
+      - targets: ["host.docker.internal:8085"]
+        labels: {application: payment-service}
+      - targets: ["host.docker.internal:8086"]
+        labels: {application: notification-service}
+
+  # Per-queue depth (queue_coarse_metrics: ready + unacked per queue) without the cost of
+  # per-object metrics for every family. dlq_messages{queue} is a recording rule over it.
+  - job_name: rabbitmq-queues
+    metrics_path: /metrics/detailed
+    params:
+      family: [queue_coarse_metrics]
+      vhost: [dcp]
+    static_configs:
+      - targets: ["rabbitmq:15692"]
+
+  - job_name: rabbitmq
+    static_configs:
+      - targets: ["rabbitmq:15692"]
+
+  - job_name: otel-collector
+    static_configs:
+      - targets: ["otel-collector:8888"]
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

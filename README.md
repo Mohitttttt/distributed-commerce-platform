@@ -4,7 +4,7 @@ A Java 21 / Spring Boot microservices platform for placing, cancelling and refun
 **orchestrated sagas**, a **transactional outbox**, and **RabbitMQ quorum queues** with
 broker-managed retry, designed to run entirely on one **8 GB laptop** (Docker capped at 4 GB).
 
-> **Status: Phases 0–6 complete.** Phase 0: infrastructure, messaging topology and broker
+> **Status: Phases 0–7 complete.** Phase 0: infrastructure, messaging topology and broker
 > security, verified. Phase 1: the Identity service, the API gateway and service-to-service
 > security. Phase 2: the Catalog service with a Valkey cache and the shared transactional
 > outbox relay, publishing product events to RabbitMQ under its own broker identity. Phase 3: the
@@ -19,10 +19,12 @@ broker-managed retry, designed to run entirely on one **8 GB laptop** (Docker ca
 > exact receipts, applies every cell of the decision matrices, and provides idempotent operator
 > actions, admin refunds, an invariant sweep and a fence-only `CLOSE`. Phase 6: the Notification
 > service. It turns order outcomes, registrations and reconciliation cases into one notification
-> per event, delivered to a log or to Mailpit, with broker-managed retry and a DLQ. Every phase is
-> tested against real PostgreSQL, Valkey and RabbitMQ.
-> [`PROJECT_SPEC.md`](PROJECT_SPEC.md) §16 lists the remaining phases (observability,
-> resilience, CI/CD, Kubernetes).
+> per event, delivered to a log or to Mailpit, with broker-managed retry and a DLQ. Phase 7:
+> observability. One OpenTelemetry trace follows an order from the gateway through the outbox and
+> RabbitMQ to inventory and payment and back. The §10 business metrics, five provisioned Grafana
+> dashboards and 14 Prometheus rules complete it. Every phase is tested against real PostgreSQL,
+> Valkey and RabbitMQ. [`PROJECT_SPEC.md`](PROJECT_SPEC.md) §16 lists the remaining phases
+> (resilience, CI/CD, Kubernetes).
 
 ## Architecture
 
@@ -126,6 +128,24 @@ Phase 6 integration tests peaked at PostgreSQL **76 MiB** and RabbitMQ **226 MiB
 (notification-service, including five broker-delayed redeliveries of one event before it is parked
 in the DLQ). Mailpit (Compose profile `mail`) is limited to 64 MiB.
 
+Phase 7 adds the `observability` profile. Its four limits sum to the 704 MiB of §13, split
+differently: Grafana 12.4.16 gets **256 MiB** (it never became ready at 128 MiB) and Jaeger
+**128 MiB** (it used 12–41 MiB, with `max_traces: 5000`):
+
+| Container | Limit | Measured (six services under test) |
+|---|---|---|
+| OTel Collector 0.166.0 | 128 MiB | 95 MiB |
+| Jaeger 2.20.0 (in-memory) | 128 MiB | 18–41 MiB |
+| Prometheus 3.16.0 (2 days / 256 MB) | 192 MiB | 53–74 MiB |
+| Grafana 12.4.16 | 256 MiB | 184–224 MiB |
+| **Observability total** | **704 MiB** | |
+
+In the Phase 7 exit test, six packaged services ran on the host with
+`-Xmx256m -XX:MaxMetaspaceSize=192m -XX:+UseSerialGC`. Their working sets were 91–159 MiB each,
+about 0.74 GiB in total. Identity and Catalog need about 129 MB of metaspace, so a 128m cap fails
+with `OutOfMemoryError: Metaspace`
+([ADR-0010 §8](docs/adr/0010-observability-tracing-metrics-and-alerting.md)).
+
 Since Phase 5, every forked test JVM is limited to `-Xmx640m` (serial GC, capped metaspace) and
 Maven to `-Xmx384m` (ADR-0008 §5). Before that limit, an unbounded fork defaulted to a quarter of
 host RAM and exhausted native memory on the 8 GB laptop.
@@ -218,6 +238,18 @@ the deviations).
 | Delivery | `log` by default (structured, address masked). Profile `mail` uses a small JDK-socket SMTP client to Mailpit; no mail library is added. Addresses outside a strict pattern are refused, and CR/LF are stripped from headers | `SmtpNotifierTest` against an in-process SMTP catcher (dot-stuffing, 4xx/5xx mapping, injection attempts) |
 | API and permissions | `GET /api/v1/notifications` returns the caller's own notifications (user tokens only), routed by the gateway. The broker lets only order-service publish order events and only identity-service publish `identity.user-registered`; notification publishes nothing | `NotificationApiIT`, `GatewayIT`, `NotificationMessagingIT` (every other producer refused) |
 
+## Observability (Phase 7)
+
+| Concern | Implementation | Verified by |
+|---|---|---|
+| One trace across HTTP and RabbitMQ (exit criterion) | Micrometer Tracing on the OpenTelemetry bridge, with no agent. The outbox stores the request's `traceparent` with the row. The relay publishes under a `PRODUCER` span continued from it, and the inbox consumes under a `CONSUMER` span, so asynchronous saga steps stay in the request's trace ([ADR-0010](docs/adr/0010-observability-tracing-metrics-and-alerting.md)) | `MessageTracingIT`. The 2026-12-08 exit test placed an order through the gateway; Jaeger holds one 45-span trace across gateway, catalog, order, inventory and payment, with every saga step as a publish/receive pair |
+| Metrics | The §10 names: saga, fence, reconciliation, outbox lag, consumed and duplicate messages, rate limiting, payment outcomes. `dlq_messages` is a recording rule over the broker's own metrics | `OutboxGaugesIT`, service ITs reading the renamed meters |
+| Dashboards and alerts as code | Five Grafana dashboards and Prometheus and Jaeger data sources, all provisioned. 14 Prometheus rules: DLQ, outbox lag, unresolved and operator cases, mismatches, stale commands, fence deadline, reservation expiry, limiter fallback, error rate, service down | `promtool test rules` (`rules_test.yml`); the exit test loaded all five dashboards and 14 rules, and Grafana opened the trace through its Jaeger data source |
+| Logs and health | One JSON object per line with `service`, `traceId`, `spanId` and `correlationId`. Readiness covers the database and broker; liveness covers the process only | Service startup and the exit test |
+
+Jaeger is pinned to **2.20.0**: 2.21 removed the internal `/api/services` endpoint that Grafana
+12.4's Jaeger data source calls (ADR-0010 §7).
+
 ## Quick start (Windows + Docker Desktop/WSL2, Linux, macOS)
 
 Prerequisites: JDK 21, Docker with Compose v2. Git Bash on Windows for the provisioning script.
@@ -255,8 +287,20 @@ CATALOG_DB_URL=jdbc:postgresql://localhost:5432/catalog_db VALKEY_HOST=localhost
 #    add INVENTORY_SERVICE_URL=http://localhost:8083 to the gateway)
 INVENTORY_DB_URL=jdbc:postgresql://localhost:5432/inventory_db   IDENTITY_JWKS_URI=http://localhost:8081/.well-known/jwks.json ./mvnw -pl services/inventory-service spring-boot:run
 
-# 8. Stop (keeps data volumes)
-docker compose -f infra/docker/docker-compose.yml down
+# 8. Observability: OTel Collector, Jaeger (http://localhost:16686), Prometheus (:9090), Grafana (:3000)
+docker compose -f infra/docker/docker-compose.yml --profile observability up -d
+#    then start services with DCP_TRACING_EXPORT_ENABLED=true
+
+# 9. Stop (keeps data volumes)
+docker compose -f infra/docker/docker-compose.yml --profile observability down
+```
+
+If another project already uses host port 5432 or 6379, publish ours elsewhere and point the
+services at it:
+
+```bash
+DCP_POSTGRES_HOST_PORT=15432 DCP_VALKEY_HOST_PORT=16379 docker compose -f infra/docker/docker-compose.yml up -d
+# services: *_DB_URL=jdbc:postgresql://localhost:15432/<service>_db  VALKEY_PORT=16379
 ```
 
 **Memory tips (8 GB hosts).** Set `memory=4GB` in `%UserProfile%\.wslconfig` so the Docker VM
@@ -268,7 +312,8 @@ cannot starve Windows. Run the infrastructure alone (about 1 GB) while developin
 ```
 platform/   common-events, common-messaging, common-web, common-test, platform-bom
 services/   api-gateway, identity, catalog, inventory, order, payment, notification
-infra/docker/   Compose stack, Postgres init, RabbitMQ conf/topology/ACL/provisioning
+infra/docker/   Compose stack, Postgres init, RabbitMQ conf/topology/ACL/provisioning,
+                observability/ (collector, Jaeger, Prometheus rules, Grafana provisioning)
 infra/scripts/  JWT signing-key generation (keys are written outside the repository)
 docs/adr/   architecture decision records; docs/events.md: message catalogue
 ```
@@ -281,5 +326,9 @@ docs/adr/   architecture decision records; docs/events.md: message catalogue
   [ADR-0003](docs/adr/0003-quorum-queues-and-broker-managed-retry.md) messaging,
   [ADR-0004](docs/adr/0004-identity-token-endpoints-gateway-and-mapping.md) identity, gateway and mapping,
   [ADR-0005](docs/adr/0005-outbox-relay-ordering-and-unroutable-events.md) outbox relay,
-  [ADR-0006](docs/adr/0006-inventory-fencing-receipts-and-consumer-settlement.md) inventory fencing, receipts and consumer settlement
+  [ADR-0006](docs/adr/0006-inventory-fencing-receipts-and-consumer-settlement.md) inventory fencing, receipts and consumer settlement,
+  [ADR-0007](docs/adr/0007-order-saga-orchestration-handoff-and-deadlines.md) order saga, handoff and deadlines,
+  [ADR-0008](docs/adr/0008-payment-reconciliation-and-property-tests.md) payment and reconciliation,
+  [ADR-0009](docs/adr/0009-notification-delivery-retry-and-recipients.md) notification delivery,
+  [ADR-0010](docs/adr/0010-observability-tracing-metrics-and-alerting.md) observability
 - [`docs/events.md`](docs/events.md): message catalogue

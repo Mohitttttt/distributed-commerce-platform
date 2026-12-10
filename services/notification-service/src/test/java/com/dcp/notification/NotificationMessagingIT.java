@@ -59,7 +59,7 @@ class NotificationMessagingIT extends AbstractNotificationIT {
     }
 
     double duplicates(String type) {
-        Counter counter = meters.find("inbox_messages").tags("consumer", "notification-service", "type", type,
+        Counter counter = meters.find("messages_consumed").tags("consumer", "notification-service", "type", type,
                 "outcome", "duplicate").counter();
         return counter == null ? 0 : counter.count();
     }

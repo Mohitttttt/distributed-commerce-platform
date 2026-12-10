@@ -217,7 +217,6 @@ public class InventoryCommandService {
         Map<String, StockLevel> stock = repository.lockStock(lines.stream().map(Line::sku).toList());
         List<LineFailure> failures = Availability.check(lines, stock);
         if (!failures.isEmpty()) {
-            meters.counter("inventory_reservations", "outcome", "failed").increment();
             return Optional.of(failNewReservation(op, reservationId, Availability.reason(failures), lines, failures));
         }
         // All lines available: reserve every line, or nothing (any database error rolls back all of it).
@@ -236,6 +235,7 @@ public class InventoryCommandService {
 
     private Reply failNewReservation(Operation op, UUID reservationId, String reason, List<Line> lines,
                                      List<LineFailure> failures) {
+        meters.counter("inventory_reservation_failures", "reason", reason).increment();
         repository.insertReservation(reservationId, op.orderId(), ReservationStatus.FAILED, op.generation(), null,
                 reason);
         repository.insertLines(reservationId, lines,
@@ -248,6 +248,7 @@ public class InventoryCommandService {
     }
 
     private Reply reserveFailed(Operation op, String reason, List<LineFailure> failures, Reservation existing) {
+        meters.counter("inventory_reservation_failures", "reason", reason).increment();
         Reply reply = emit(op.orderId(), op.envelope(), InventoryContracts.RESERVATION_FAILED,
                 new InventoryReservationFailed(op.orderId(), op.sagaId(), op.step(), op.generation(),
                         op.operationKey(), reason, failures));
@@ -412,7 +413,8 @@ public class InventoryCommandService {
         if (accepted != op.generation()) {
             log.warn("Stale {} for order {} rejected: generation {}, accepted {}", op.commandType(), op.orderId(),
                     op.generation(), accepted);
-            meters.counter("inventory_stale_commands", "command", op.commandType()).increment();
+            meters.counter("stale_saga_commands_rejected", "participant", PARTICIPANT, "command", op.commandType())
+                    .increment();
             Reply reply = emit(op.orderId(), op.envelope(), InventoryContracts.STALE_COMMAND_REJECTED,
                     new StaleSagaCommandRejected(PARTICIPANT, op.orderId(), op.sagaId(), op.step(), op.generation(),
                             op.operationKey(), op.commandType(), accepted));

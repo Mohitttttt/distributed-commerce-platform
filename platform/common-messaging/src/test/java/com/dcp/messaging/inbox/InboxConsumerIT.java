@@ -214,11 +214,14 @@ class InboxConsumerIT {
                 throw next;
             }
         });
+        io.micrometer.core.instrument.simple.SimpleMeterRegistry meters =
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
         InboxDispatcher dispatcher = new InboxDispatcher(handlers, jdbc,
                 new TransactionTemplate(new DataSourceTransactionManager(dataSource)), JSON, "inventory-service",
-                null);
+                meters);
         org.springframework.amqp.core.Message message = delivered(fenceEnvelope(messageId, UUID.randomUUID(),
                 "FenceOrder", 1));
+        message.getMessageProperties().setConsumerQueue("inventory.commands.q");
 
         failure.set(new IllegalStateException("SMTP briefly unavailable"));
         assertThat(dispatcher.process(message)).isEqualTo(Settlement.RETRY);
@@ -237,6 +240,15 @@ class InboxConsumerIT {
                 "transaction=false", "idleInTransaction=0", "recorded=0");
         assertThat(jdbc.queryForObject("SELECT count(*) FROM processed_message WHERE message_id = ?", Integer.class,
                 messageId)).isEqualTo(1);
+
+        // PROJECT_SPEC.md §10: messages_consumed_total{queue,outcome} and idempotent_duplicates_total.
+        for (String outcome : List.of("retry", "rejected", "processed", "duplicate")) {
+            assertThat(meters.get("messages_consumed").tags("queue", "inventory.commands.q", "consumer",
+                    "inventory-service", "type", "FenceOrder", "outcome", outcome).counter().count())
+                    .as(outcome).isEqualTo(1.0);
+        }
+        assertThat(meters.get("idempotent_duplicates").tags("consumer", "inventory-service", "type", "FenceOrder")
+                .counter().count()).isEqualTo(1.0);
     }
 
     private static org.springframework.amqp.core.Message delivered(byte[] body) {

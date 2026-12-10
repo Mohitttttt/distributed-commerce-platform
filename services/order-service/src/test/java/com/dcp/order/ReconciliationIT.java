@@ -9,6 +9,7 @@ import com.dcp.order.reconcile.InvariantSweep;
 import com.dcp.order.reconcile.ReconciliationScheduler;
 import com.dcp.order.reconcile.ReconciliationService;
 import com.dcp.order.reconcile.ReconciliationService.Result;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.util.List;
@@ -44,7 +45,15 @@ class ReconciliationIT extends AbstractOrderIT {
     @Autowired
     CaseFenceHandler caseFences;
 
+    @Autowired
+    MeterRegistry meterRegistry;
+
     Api api;
+
+    /** The registered {@code payment_order_mismatches} gauge, as Prometheus scrapes it. */
+    double mismatchGauge() {
+        return meterRegistry.get("payment_order_mismatches").gauge().value();
+    }
 
     @BeforeEach
     void api() {
@@ -569,7 +578,11 @@ class ReconciliationIT extends AbstractOrderIT {
 
             inventory(orderId, 2, "RELEASED");
             payment(orderId, 2, "AUTHORIZED", total(orderId));
+            double before = mismatchGauge();
             assertThat(sweep.check(orderId)).isEqualTo(InvariantSweep.Verdict.REPAIR_STARTED);
+            assertThat(mismatchGauge()).as("outstanding while the repair runs").isEqualTo(before + 1);
+            sweep.runOnce(0, Duration.ZERO);
+            assertThat(mismatchGauge()).as("a later pass that finds nothing does not clear it").isEqualTo(before + 1);
 
             assertThat(orderStatus(orderId)).isEqualTo("CANCELLED");
             assertThat(sagas(orderId)).last().isEqualTo("CANCELLATION:RUNNING:3:INVARIANT_REPAIR");
@@ -580,6 +593,7 @@ class ReconciliationIT extends AbstractOrderIT {
             assertThat(sagas(orderId)).last().isEqualTo("CANCELLATION:COMPLETED:3:INVARIANT_REPAIR");
             assertThat(orderStatus(orderId)).isEqualTo("CANCELLED");
             assertThat(events(orderId)).as("not re-emitted for a repair").containsExactly("OrderCancelled");
+            assertThat(mismatchGauge()).as("cleared once the repair completed").isEqualTo(before);
         }
 
         @Test
@@ -598,7 +612,12 @@ class ReconciliationIT extends AbstractOrderIT {
             UUID orderId = confirmed();
             inventory(orderId, 1, "COMMITTED");
             payment(orderId, 1, "AUTHORIZED", total(orderId));
+            double before = mismatchGauge();
             assertThat(sweep.check(orderId)).isEqualTo(InvariantSweep.Verdict.CASE_OPENED);
+            assertThat(mismatchGauge()).isEqualTo(before + 1);
+            sweep.runOnce(0, Duration.ZERO);
+            assertThat(mismatchGauge()).as("the case keeps the order out of later passes, not out of the gauge")
+                    .isEqualTo(before + 1);
             UUID caseId = openCase(orderId);
             assertThat(caseRow(caseId)).isEqualTo("INVARIANT_VIOLATION:AWAITING_OPERATOR:-");
             assertThat(orderStatus(orderId)).isEqualTo("CONFIRMED");
@@ -637,6 +656,7 @@ class ReconciliationIT extends AbstractOrderIT {
             payment(orderId, 2, "AUTHORIZED", total(orderId));
             assertThat(run(caseId).cell()).isEqualTo("I1");
             assertThat(caseRow(caseId)).isEqualTo("INTENT_CONFLICT:AWAITING_OPERATOR:-");
+            assertThat(mismatchGauge()).as("relabelled, but the violation still stands").isEqualTo(before + 1);
 
             // The operator fixed the payment; a repeated CLOSE verifies with fresh queries.
             payment(orderId, 2, "CAPTURED", total(orderId));
@@ -646,6 +666,7 @@ class ReconciliationIT extends AbstractOrderIT {
             assertThat(caseRow(caseId)).isEqualTo("INTENT_CONFLICT:RESOLVED:CLOSE");
             assertThat(orderStatus(orderId)).isEqualTo("CONFIRMED");
             assertThat(generation(orderId)).as("no further generation").isEqualTo(2);
+            assertThat(mismatchGauge()).as("cleared once CLOSE proved the invariant").isEqualTo(before);
         }
 
         @Test

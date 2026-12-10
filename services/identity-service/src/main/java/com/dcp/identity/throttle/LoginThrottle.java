@@ -60,6 +60,7 @@ public final class LoginThrottle {
             Counter.builder("rate_limit_rejections")
                     .description("Requests rejected by a rate limiter")
                     .tag("limiter", scope)
+                    .tag("route", scope)
                     .tag("store", fallbackActive.get() == 1 ? "local" : "redis")
                     .register(meters)
                     .increment();

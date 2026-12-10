@@ -220,14 +220,14 @@ public class PaymentCommandService {
             repository.insertPayment(paymentId, op.orderId(), c.customerId(), c.amount(), c.currency(),
                     PaymentStatus.DECLINED, decline.get(), null, op.generation());
             repository.operation(UuidV7.generate(clock), paymentId, "DECLINE", null, op.generation(), decline.get());
-            meters.counter("payment_authorizations", "outcome", "declined").increment();
+            meters.counter("payment_outcomes", "operation", "authorize", "status", "declined").increment();
             return Optional.of(declined(op, decline.get(), PaymentStatus.DECLINED, 0));
         }
         repository.insertPayment(paymentId, op.orderId(), c.customerId(), c.amount(), c.currency(),
                 PaymentStatus.AUTHORIZED, null, properties.authorizationTtl(), op.generation());
         repository.operation(UuidV7.generate(clock), paymentId, "AUTHORIZE", null, op.generation(), "AUTHORIZED");
         Payment created = repository.findPayment(op.orderId()).orElseThrow();
-        meters.counter("payment_authorizations", "outcome", "authorized").increment();
+        meters.counter("payment_outcomes", "operation", "authorize", "status", "authorized").increment();
         Reply reply = emit(op.orderId(), envelope, PaymentContracts.AUTHORIZED, new PaymentAuthorized(op.orderId(),
                 op.sagaId(), op.step(), op.generation(), op.operationKey(), paymentId,
                 created.authorizationExpiresAt()));
@@ -272,7 +272,7 @@ public class PaymentCommandService {
                 }
                 long version = repository.transition(p, PaymentStatus.CAPTURED, null);
                 repository.operation(UuidV7.generate(clock), p.id(), "CAPTURE", null, op.generation(), "CAPTURED");
-                meters.counter("payment_captures", "outcome", "captured").increment();
+                meters.counter("payment_outcomes", "operation", "capture", "status", "captured").increment();
                 yield captured(op, p.id(), PaymentStatus.CAPTURED, version);
             }
             case CAPTURED, REFUND_PENDING, REFUND_FAILED, REFUNDED -> captured(op, p.id(), p.status(), p.version());
@@ -289,7 +289,7 @@ public class PaymentCommandService {
     }
 
     private Reply captureFailed(Operation op, String reason, PaymentStatus state, long version) {
-        meters.counter("payment_captures", "outcome", "failed").increment();
+        meters.counter("payment_outcomes", "operation", "capture", "status", "failed").increment();
         Reply reply = emit(op.orderId(), op.envelope(), PaymentContracts.CAPTURE_FAILED, new PaymentCaptureFailed(
                 op.orderId(), op.sagaId(), op.step(), op.generation(), op.operationKey(), reason));
         record(op, reply, reply.type(), reason, state == null ? null : state.name(), version);
@@ -319,6 +319,7 @@ public class PaymentCommandService {
             case AUTHORIZED -> {
                 long version = repository.transition(p, PaymentStatus.VOIDED, null);
                 repository.operation(UuidV7.generate(clock), p.id(), "VOID", null, op.generation(), "VOIDED");
+                meters.counter("payment_outcomes", "operation", "void", "status", "voided").increment();
                 yield voided(op, PaymentStatus.VOIDED, version);
             }
             // No funds held: nothing to release, the reply reports the state as it is.
@@ -327,6 +328,7 @@ public class PaymentCommandService {
                 Reply reply = emit(op.orderId(), envelope, PaymentContracts.VOID_REJECTED, new PaymentVoidRejected(
                         op.orderId(), op.sagaId(), op.step(), op.generation(), op.operationKey(), ALREADY_CAPTURED));
                 record(op, reply, reply.type(), ALREADY_CAPTURED, p.status().name(), p.version());
+                meters.counter("payment_outcomes", "operation", "void", "status", "rejected").increment();
                 yield reply;
             }
         });
@@ -372,7 +374,7 @@ public class PaymentCommandService {
                         op.sagaId(), op.step(), op.operationKey(), properties.simulation().refundDelay());
                 repository.operation(UuidV7.generate(clock), p.id(), "REFUND_START", c.refundAttemptId(),
                         op.generation(), "REFUND_PENDING");
-                meters.counter("payment_refunds", "outcome", "started").increment();
+                meters.counter("payment_outcomes", "operation", "refund", "status", "started").increment();
                 return Optional.empty(); // replied by the RefundCompleter when the attempt settles
             }
             case REFUND_PENDING -> {
@@ -385,7 +387,7 @@ public class PaymentCommandService {
                     repository.adoptAttempt(pending.id(), op.generation(), op.sagaId(), op.step(), op.operationKey());
                     repository.operation(UuidV7.generate(clock), p.id(), "REFUND_ADOPT", pending.id(), op.generation(),
                             "REFUND_PENDING");
-                    meters.counter("payment_refunds", "outcome", "adopted").increment();
+                    meters.counter("payment_outcomes", "operation", "refund", "status", "adopted").increment();
                     log.info("RefundPayment {} for order {} adopted pending attempt {} from generation {}",
                             c.refundAttemptId(), op.orderId(), pending.id(), pending.sagaGeneration());
                 } else {
@@ -438,7 +440,7 @@ public class PaymentCommandService {
         if (attempt.sagaGeneration() != accepted) {
             log.warn("Refund attempt {} for order {} is held: generation {}, accepted {}; awaiting adoption",
                     attemptId, attempt.orderId(), attempt.sagaGeneration(), accepted);
-            meters.counter("payment_refunds", "outcome", "held_by_fence").increment();
+            meters.counter("payment_outcomes", "operation", "refund", "status", "held_by_fence").increment();
             return;
         }
         Optional<String> failure = rules.refundFailure(attempt.amount());
@@ -447,7 +449,7 @@ public class PaymentCommandService {
         repository.completeAttempt(attemptId, failure.isEmpty(), failure.orElse(null));
         repository.operation(UuidV7.generate(clock), p.id(), failure.isPresent() ? "REFUND_FAIL" : "REFUND", attemptId,
                 attempt.sagaGeneration(), target.name());
-        meters.counter("payment_refunds", "outcome", failure.isPresent() ? "failed" : "refunded").increment();
+        meters.counter("payment_outcomes", "operation", "refund", "status", failure.isPresent() ? "failed" : "refunded").increment();
         UUID orderId = attempt.orderId();
         Reply reply = failure.isPresent()
                 ? reply(orderId, PaymentContracts.REFUND_FAILED, new PaymentRefundFailed(orderId, attempt.sagaId(),
@@ -483,7 +485,8 @@ public class PaymentCommandService {
         if (accepted != op.generation()) {
             log.warn("Stale {} for order {} rejected: generation {}, accepted {}", op.commandType(), op.orderId(),
                     op.generation(), accepted);
-            meters.counter("payment_stale_commands", "command", op.commandType()).increment();
+            meters.counter("stale_saga_commands_rejected", "participant", PARTICIPANT, "command", op.commandType())
+                    .increment();
             Reply reply = emit(op.orderId(), op.envelope(), PaymentContracts.STALE_COMMAND_REJECTED,
                     new StaleSagaCommandRejected(PARTICIPANT, op.orderId(), op.sagaId(), op.step(), op.generation(),
                             op.operationKey(), op.commandType(), accepted));

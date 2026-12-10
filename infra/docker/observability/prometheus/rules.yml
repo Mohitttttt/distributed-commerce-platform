@@ -1,0 +1,96 @@
+# Recording and alert rules (PROJECT_SPEC.md §10). Thresholds are local-development values;
+# rules_test.yml exercises every alert with promtool.
+groups:
+  - name: dcp-recording
+    rules:
+      # §10 metric dlq_messages{queue}: messages waiting in each dead-letter queue.
+      - record: dlq_messages
+        expr: sum by (queue) (rabbitmq_detailed_queue_messages{queue=~".+\\.dlq"})
+
+  - name: dcp-messaging
+    rules:
+      - alert: DeadLetterQueueNotEmpty
+        expr: dlq_messages > 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.queue }} holds {{ $value }} dead-lettered message(s)"
+          description: "A message was rejected permanently or exhausted its delivery limit (ADR-0003). Inspect it, fix the cause, then replay or discard it."
+      - alert: OutboxPublishLagHigh
+        expr: max by (service) (outbox_publish_lag_seconds) > 60
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.service }}: oldest unpublished outbox message is {{ $value | humanizeDuration }} old"
+          description: "The outbox relay is not publishing: broker unreachable, relay stopped, or messages failing repeatedly."
+
+  - name: dcp-saga-and-reconciliation
+    rules:
+      - alert: ReconciliationCaseUnresolved
+        expr: sum by (service) (reconciliation_cases_unresolved{status=~"OPEN|CLAIMED"}) > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value }} reconciliation case(s) still being resolved automatically"
+      - alert: ReconciliationCaseAwaitingOperator
+        expr: sum by (service) (reconciliation_cases_unresolved{status="AWAITING_OPERATOR"}) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $value }} reconciliation case(s) need an operator decision"
+          description: "Automatic resolution stopped (AWAITING_OPERATOR). Resolve via the admin case API."
+      - alert: PaymentOrderMismatch
+        expr: max by (service) (payment_order_mismatches) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $value }} final order(s) whose payment or stock violates I1-I4"
+      - alert: ParticipantGenerationMismatch
+        expr: max by (service) (participant_generation_mismatches) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $value }} unresolved INTENT_CONFLICT case(s): a participant reported an unexpected saga generation"
+      - alert: StaleSagaCommandsRepeated
+        expr: sum by (service, participant) (increase(stale_saga_commands_rejected_total[10m])) > 3
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.participant }} rejected {{ $value }} stale saga commands in 10 minutes"
+      - alert: SagaFenceDeadlinePassed
+        expr: sum by (service, participant) (increase(saga_fence_operations_total{outcome="deadline_passed"}[5m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "A {{ $labels.participant }} fence was not acknowledged within its deadline"
+      - alert: InventoryReservationExpired
+        expr: sum by (service) (increase(inventory_reservations_expired_total[5m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value }} inventory reservation(s) expired before commit"
+      - alert: SagaHandoffInsufficientLease
+        expr: sum by (service) (increase(saga_handoffs_total{trigger="INSUFFICIENT_LEASE"}[5m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "An order was cancelled because its reservation lease was too short to commit"
+
+  - name: dcp-security
+    rules:
+      - alert: RateLimiterFallbackActive
+        expr: max by (service) (rate_limiter_fallback_active) == 1
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.service }} rate limiting runs on local per-instance limits: Valkey unreachable"
+
+  - name: dcp-availability
+    rules:
+      - alert: HighErrorRate
+        expr: |
+          sum by (service) (rate(http_server_requests_seconds_count{status=~"5.."}[5m]))
+            / sum by (service) (rate(http_server_requests_seconds_count[5m])) > 0.05
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.service }}: {{ $value | humanizePercentage }} of requests fail with 5xx"
+      - alert: ServiceDown
+        expr: up{job="dcp-services"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.application }} is not answering its metrics scrape"

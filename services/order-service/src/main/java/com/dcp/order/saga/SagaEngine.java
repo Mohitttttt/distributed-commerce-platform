@@ -27,8 +27,10 @@ import com.dcp.order.saga.SagaRepository.SagaRow;
 import com.dcp.order.saga.SagaRepository.StepRow;
 import com.dcp.web.id.UuidV7;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.EnumMap;
 import java.util.ArrayList;
 import java.util.List;
@@ -113,7 +115,7 @@ public class SagaEngine {
                 placement.id(), timings.compensationRetryWindow());
         startFences(repository.findOrder(order.id()).orElseThrow(), repository.findSaga(successorId).orElseThrow(),
                 causationId);
-        meters.counter("order_saga_handoffs", "trigger", trigger.name()).increment();
+        meters.counter("saga_handoffs", "trigger", trigger.name()).increment();
         return successorId;
     }
 
@@ -232,12 +234,18 @@ public class SagaEngine {
 
     public void inventoryFenceRejected(MessageEnvelope<InventoryMessages.OrderFenceRejected> envelope) {
         InventoryMessages.OrderFenceRejected r = envelope.payload();
-        onReply(envelope, r.orderId(), r.sagaId(), null, r.step(), ctx -> conflict(ctx, "OrderFenceRejected"));
+        onReply(envelope, r.orderId(), r.sagaId(), null, r.step(), ctx -> {
+            fenceOperation(ctx.step().step(), "rejected");
+            conflict(ctx, "OrderFenceRejected");
+        });
     }
 
     public void paymentFenceRejected(MessageEnvelope<PaymentMessages.OrderFenceRejected> envelope) {
         PaymentMessages.OrderFenceRejected r = envelope.payload();
-        onReply(envelope, r.orderId(), r.sagaId(), null, r.step(), ctx -> conflict(ctx, "OrderFenceRejected"));
+        onReply(envelope, r.orderId(), r.sagaId(), null, r.step(), ctx -> {
+            fenceOperation(ctx.step().step(), "rejected");
+            conflict(ctx, "OrderFenceRejected");
+        });
     }
 
     public void inventoryReserved(MessageEnvelope<InventoryMessages.InventoryReserved> envelope) {
@@ -415,6 +423,9 @@ public class SagaEngine {
                 || !repository.deadlinePassed(row.get().stepDeadlineAt())) {
             return;
         }
+        if (step == Step.FENCE_INVENTORY || step == Step.FENCE_PAYMENT) {
+            fenceOperation(step, "deadline_passed");
+        }
         if (step.isCompensation()) {
             if (repository.deadlinePassed(saga.windowDeadlineAt())) {
                 openCase(order.get(), saga, "RETRY_WINDOW_EXHAUSTED", "OPEN", null, null);
@@ -565,9 +576,15 @@ public class SagaEngine {
 
     private void fenced(Context ctx, UUID controlOperationId, long acceptedGeneration) {
         if (!ctx.saga().id().equals(controlOperationId) || acceptedGeneration != ctx.saga().generation()) {
+            fenceOperation(ctx.step().step(), "mismatch");
             conflict(ctx, "OrderFenced");
             return;
         }
+        fenceOperation(ctx.step().step(), "accepted");
+        // Fences are a saga's first steps: from the saga's start to this acknowledgement.
+        Timer.builder("saga_fence_duration").tag("participant", participant(ctx.step().step()))
+                .publishPercentileHistogram().register(meters)
+                .record(elapsedSince(ctx.saga().startedAt()));
         succeed(ctx);
         Map<Step, StepRow> steps = stepsOf(ctx.saga().id());
         boolean bothFenced = steps.get(Step.FENCE_INVENTORY).status() == StepStatus.SUCCEEDED
@@ -668,6 +685,7 @@ public class SagaEngine {
         SagaRow compensating = reload(saga);
         repository.insertStep(saga.id(), plan.inventory(), StepStatus.PENDING, null, operationKey(saga, plan.inventory()));
         issue(order, compensating, plan.inventory(), causationId);
+        compensation(saga, plan.inventory());
         if (plan.payment() == null) {
             repository.insertStep(saga.id(), Step.VOID_PAYMENT, StepStatus.NOT_REQUIRED, null,
                     operationKey(saga, Step.VOID_PAYMENT));
@@ -676,6 +694,7 @@ public class SagaEngine {
                     : operationKey(saga, plan.payment());
             repository.insertStep(saga.id(), plan.payment(), StepStatus.PENDING, null, key);
             issue(order, compensating, plan.payment(), causationId);
+            compensation(saga, plan.payment());
         }
     }
 
@@ -736,7 +755,7 @@ public class SagaEngine {
 
     private void reissue(OrderRow order, SagaRow saga, Step step) {
         issue(order, saga, step, null);
-        meters.counter("order_saga_commands_reissued", "step", step.name()).increment();
+        meters.counter("saga_step_reissues", "step", step.name()).increment();
     }
 
     /** Writes the step's command to the outbox and marks it issued with a database-time deadline. */
@@ -826,7 +845,31 @@ public class SagaEngine {
                     new OrderOutcome(done.id(), done.customerId(), done.status().name(), done.totalAmount(),
                             done.currency(), reason, done.sagaGeneration()), done.id(), causationId);
         }
-        meters.counter("order_saga_completed", "type", saga.type().name(), "outcome", finalState.name()).increment();
+        if (!repair) {
+            meters.counter("orders_completed", "status", finalState.name(), "saga_type", saga.type().name())
+                    .increment();
+        }
+        Timer.builder("saga_duration").tag("saga_type", saga.type().name()).tag("outcome", finalState.name())
+                .publishPercentileHistogram().register(meters).record(elapsedSince(saga.startedAt()));
+    }
+
+    // ---- metrics (PROJECT_SPEC.md §10) ----------------------------------------------------------
+
+    private void fenceOperation(Step step, String outcome) {
+        meters.counter("saga_fence_operations", "participant", participant(step), "outcome", outcome).increment();
+    }
+
+    private void compensation(SagaRow saga, Step step) {
+        meters.counter("saga_compensations", "reason", saga.trigger().name(), "step", step.name()).increment();
+    }
+
+    private static String participant(Step step) {
+        return step == Step.FENCE_PAYMENT ? "payment" : "inventory";
+    }
+
+    private Duration elapsedSince(Instant start) {
+        Duration elapsed = start == null ? Duration.ZERO : Duration.between(start, clock.instant());
+        return elapsed.isNegative() ? Duration.ZERO : elapsed;
     }
 
     private static com.dcp.events.MessageContract<OrderOutcome> outcomeEvent(OrderStatus finalState) {
@@ -878,7 +921,9 @@ public class SagaEngine {
         outbox.append(OrderEvents.ORDER_RECONCILIATION_REQUIRED, OrderEvents.AGGREGATE_TYPE, order.id().toString(),
                 new ReconciliationRequired(order.id(), caseId, sagaId, reason, status, order.status().name()),
                 order.id(), causationId);
-        meters.counter("order_saga_cases_opened", "reason", reason).increment();
+        String sagaType = sagaId == null ? "NONE"
+                : repository.findSaga(sagaId).map(s -> s.type().name()).orElse("NONE");
+        meters.counter("reconciliation_cases_opened", "reason", reason, "saga_type", sagaType).increment();
         return caseId;
     }
 

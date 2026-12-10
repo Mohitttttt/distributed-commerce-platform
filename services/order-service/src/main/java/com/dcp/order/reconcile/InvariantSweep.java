@@ -15,7 +15,6 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -44,7 +43,6 @@ public class InvariantSweep {
     private final TransactionTemplate transactions;
     private final JsonMapper json;
     private final MeterRegistry meters;
-    private final AtomicLong mismatches = new AtomicLong();
 
     public InvariantSweep(JdbcTemplate jdbc, SagaRepository sagas, SagaEngine engine, ParticipantClient participants,
                           TransactionTemplate transactions, JsonMapper json, MeterRegistry meters) {
@@ -55,9 +53,33 @@ public class InvariantSweep {
         this.transactions = transactions;
         this.json = json;
         this.meters = meters;
-        Gauge.builder("payment_order_mismatches", mismatches, AtomicLong::get)
-                .description("Final orders whose participants violated I1-I4 in the last sweep pass")
+        Gauge.builder("payment_order_mismatches", this, InvariantSweep::outstandingMismatches)
+                .description("Final orders with an I1-I4 violation not yet resolved: an unresolved case "
+                        + "opened as INVARIANT_VIOLATION, or an active INVARIANT_REPAIR saga")
                 .register(meters);
+    }
+
+    /**
+     * Orders whose detected violation is still outstanding, read at scrape time. Once the sweep has
+     * opened a case or started a repair, the order is excluded from later passes; counting the passes'
+     * findings would therefore clear the alert while the mismatch is still unresolved. A case counts by
+     * the reason it was opened with (its append-only {@code OPENED} event): a refused CLOSE fence or a
+     * CLOSE whose verification still fails relabels it {@code INTENT_CONFLICT}, and the violation still
+     * stands. A failed query
+     * reports {@code NaN} for that scrape rather than a stale value.
+     */
+    public double outstandingMismatches() {
+        try {
+            Long count = jdbc.queryForObject("SELECT count(DISTINCT order_id) FROM ("
+                    + "SELECT rc.order_id FROM reconciliation_case rc WHERE rc.status <> 'RESOLVED' AND EXISTS ("
+                    + "SELECT 1 FROM reconciliation_case_event e WHERE e.case_id = rc.id AND e.event = 'OPENED' "
+                    + "AND e.detail ->> 'reason' = 'INVARIANT_VIOLATION') "
+                    + "UNION ALL SELECT order_id FROM saga_instance WHERE trigger = 'INVARIANT_REPAIR' "
+                    + "AND status IN ('RUNNING', 'SUSPENDED')) outstanding", Long.class);
+            return count == null ? 0 : count;
+        } catch (RuntimeException e) {
+            return Double.NaN;
+        }
     }
 
     public enum Verdict { HOLDS, REPAIR_STARTED, CASE_OPENED, SKIPPED, UNREACHABLE }
@@ -75,14 +97,7 @@ public class InvariantSweep {
             ids.forEach(id -> jdbc.update("UPDATE orders SET invariant_checked_at = now() WHERE id = ?", id));
             return ids;
         });
-        long violations = 0;
-        for (UUID orderId : batch) {
-            Verdict verdict = check(orderId);
-            if (verdict == Verdict.REPAIR_STARTED || verdict == Verdict.CASE_OPENED) {
-                violations++;
-            }
-        }
-        mismatches.set(violations);
+        batch.forEach(this::check);
         return batch.size();
     }
 
@@ -131,10 +146,5 @@ public class InvariantSweep {
             return Verdict.CASE_OPENED;
         });
         return verdict;
-    }
-
-    /** For tests and dashboards: the last pass's violation count. */
-    public long lastPassMismatches() {
-        return mismatches.get();
     }
 }

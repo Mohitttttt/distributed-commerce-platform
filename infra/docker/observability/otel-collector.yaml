@@ -1,0 +1,48 @@
+# OpenTelemetry Collector (PROJECT_SPEC.md §10, ADR-0010): services export OTLP spans here, the
+# collector batches them and forwards them to Jaeger. Metrics are scraped by Prometheus directly
+# and logs go to stdout, so this pipeline carries traces only. memory_limiter keeps the process
+# inside its 128M container limit (GOMEMLIMIT in docker-compose.yml) by refusing data, never by
+# being killed.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 96
+    spike_limit_mib: 24
+  batch:
+    send_batch_size: 512
+    timeout: 2s
+
+exporters:
+  otlp_grpc/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+service:
+  extensions: [health_check]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_grpc/jaeger]
+  telemetry:
+    metrics:
+      level: basic
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888

@@ -4,7 +4,7 @@
 # Profiles:
 #   (default)       core infra: postgres, rabbitmq, valkey  (always started)
 #   services        Spring services, added from Phase 1 onward
-#   observability   OTel Collector / Prometheus / Grafana / Jaeger, added in Phase 7
+#   observability   OTel Collector / Prometheus / Grafana / Jaeger (Phase 7, ADR-0010)
 #   mail            Mailpit, added in Phase 6
 # Start only what you need, e.g. `docker compose -f infra/docker/docker-compose.yml up -d postgres`.
 #
@@ -17,7 +17,10 @@
 #
 # Memory budget (limits, PROJECT_SPEC.md §13): postgres 384M + rabbitmq 512M + valkey 64M = 960M,
 # inside the governing 4 GB WSL VM cap (.wslconfig memory=4GB). Profile mail adds mailpit 64M
-# (image pinned and digest verified against the registry on 2026-12-06).
+# (image pinned and digest verified against the registry on 2026-12-06). Profile observability adds
+# otel-collector 128M + prometheus 192M + grafana 256M + jaeger 128M = 704M (§13's total; Grafana and
+# Jaeger rebalanced from 128/256, measured in ADR-0010; images pinned and
+# digests verified against the registry on 2026-12-06), 1664M with core infra.
 # Ports are published on 127.0.0.1 only: reachable from this machine, never from the LAN.
 # restart: "no" keeps the stack from silently consuming RAM whenever Docker Desktop starts.
 # =============================================================================
@@ -66,7 +69,7 @@ services:
       - pg-data:/var/lib/postgresql
       - ./postgres/init:/docker-entrypoint-initdb.d:ro
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${DCP_POSTGRES_HOST_PORT:-5432}:5432"   # override when 5432 is taken on the host
     networks:
       - backend
     healthcheck:
@@ -146,7 +149,7 @@ services:
       # Lets valkey-cli in the health check authenticate without a password argument.
       VALKEYCLI_AUTH: ${VALKEY_PASSWORD:?}
     ports:
-      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:${DCP_VALKEY_HOST_PORT:-6379}:6379"     # override when 6379 is taken on the host
     networks:
       - backend
     healthcheck:
@@ -193,6 +196,151 @@ services:
         limits:
           memory: 64M
           cpus: "0.25"
+
+  # ---------------------------------------------------------------------------------------------
+  # Observability profile (PROJECT_SPEC.md §10, ADR-0010): `docker compose --profile observability
+  # up -d`. Services on the host export spans to the collector on 127.0.0.1:4318 when started with
+  # DCP_TRACING_EXPORT_ENABLED=true; Prometheus scrapes them via host.docker.internal. UIs: Jaeger
+  # http://127.0.0.1:16686, Prometheus http://127.0.0.1:9090, Grafana http://127.0.0.1:3000
+  # (anonymous read-only viewer; dashboards and data sources are provisioned and not editable).
+  # Nothing is persisted: traces, series and Grafana state go with the containers. GOMEMLIMIT keeps
+  # each Go runtime below its container limit.
+  otel-collector:
+    image: otel/opentelemetry-collector:0.166.0@sha256:5dfb40297a8da893e4e9b6b98d3ddbdd9082f73611170d6381e355e08b235334
+    profiles: ["observability"]
+    hostname: otel-collector
+    restart: "no"
+    command: ["--config=/etc/otelcol/config.yaml"]
+    environment:
+      GOMEMLIMIT: 100MiB
+    volumes:
+      - ./observability/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "127.0.0.1:4317:4317"   # OTLP gRPC
+      - "127.0.0.1:4318:4318"   # OTLP HTTP (the services' exporter)
+    networks:
+      - backend
+    # The image has no shell or HTTP client, so there is no container health check; the
+    # health_check extension answers on :13133 inside the network.
+    depends_on:
+      jaeger:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: "0.5"
+
+  jaeger:
+    image: jaegertracing/jaeger:2.20.0@sha256:46a886260e04002d8f45e213fc39063fa11a50446048fdaa64786fc0840cb9f8
+    profiles: ["observability"]
+    hostname: jaeger
+    restart: "no"
+    command: ["--config=/etc/jaeger/config.yaml"]
+    environment:
+      GOMEMLIMIT: 100MiB
+    volumes:
+      - ./observability/jaeger.yaml:/etc/jaeger/config.yaml:ro
+    ports:
+      - "127.0.0.1:16686:16686"  # UI and query API
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:13133/status"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+      start_interval: 2s
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: "0.5"
+
+  prometheus:
+    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+    profiles: ["observability"]
+    hostname: prometheus
+    restart: "no"
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=2d
+      - --storage.tsdb.retention.size=256MB
+    environment:
+      GOMEMLIMIT: 150MiB
+    volumes:
+      - ./observability/prometheus:/etc/prometheus:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:9090:9090"
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9090/-/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+      start_interval: 2s
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 192M
+          cpus: "0.5"
+
+  grafana:
+    image: grafana/grafana:12.4.16@sha256:982fa6bf18cc38280a30bf08c3b673486067d4805b25a9d4756688a689a993c7
+    profiles: ["observability"]
+    hostname: grafana
+    restart: "no"
+    environment:
+      # Local, loopback-only viewer: anonymous read-only access, no login form, no basic auth, so
+      # no credential exists to leak or to default. Provisioning is the only way to change it.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_AUTH_BASIC_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GOMEMLIMIT: 200MiB
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/platform-overview.json
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks:
+      - backend
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+      start_interval: 3s
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "1.0"
 
 networks:
   backend:

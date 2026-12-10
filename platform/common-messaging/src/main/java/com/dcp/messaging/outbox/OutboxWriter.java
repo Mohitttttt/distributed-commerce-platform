@@ -1,5 +1,6 @@
 package com.dcp.messaging.outbox;
 
+import com.dcp.messaging.tracing.MessageTracing;
 import com.dcp.events.MessageContract;
 import com.dcp.events.MessageEnvelope;
 import java.nio.charset.StandardCharsets;
@@ -33,12 +34,19 @@ public class OutboxWriter {
     private final JsonMapper json;
     private final Clock clock;
     private final OutboxProperties properties;
+    private final MessageTracing tracing;
 
     public OutboxWriter(JdbcTemplate jdbc, JsonMapper json, Clock clock, OutboxProperties properties) {
+        this(jdbc, json, clock, properties, MessageTracing.NONE);
+    }
+
+    public OutboxWriter(JdbcTemplate jdbc, JsonMapper json, Clock clock, OutboxProperties properties,
+                        MessageTracing tracing) {
         this.jdbc = jdbc;
         this.json = json;
         this.clock = clock;
         this.properties = properties;
+        this.tracing = tracing;
     }
 
     /**
@@ -55,9 +63,11 @@ public class OutboxWriter {
             throw new IllegalStateException("Outbox rows must be written inside the business transaction");
         }
         UUID messageId = MessageIds.next(clock);
+        // The span that writes the message: the relay publishes it as the parent of its producer span.
+        String traceparent = tracing.currentTraceparent();
         MessageEnvelope<T> envelope = new MessageEnvelope<>(messageId, contract.messageType(),
                 contract.schemaVersion(), clock.instant(), properties.producer(), correlationId, causationId,
-                aggregateType, aggregateId, null, payload);
+                aggregateType, aggregateId, traceparent, payload);
         String body = json.writeValueAsString(envelope);
         int size = body.getBytes(StandardCharsets.UTF_8).length;
         if (size > properties.maxMessageBytes()) {
@@ -68,6 +78,9 @@ public class OutboxWriter {
         headers.put("messageType", contract.messageType());
         headers.put("schemaVersion", contract.schemaVersion());
         headers.put("correlationId", correlationId.toString());
+        if (traceparent != null) {
+            headers.put(MessageTracing.TRACEPARENT, traceparent);
+        }
         jdbc.update(INSERT, messageId, aggregateType, aggregateId, contract.messageType(), contract.exchange(),
                 contract.routingKey(), body, json.writeValueAsString(headers));
         return messageId;

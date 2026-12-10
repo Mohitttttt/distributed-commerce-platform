@@ -185,7 +185,7 @@ public class ReconciliationService {
             return unreachable(c, version, operator, unreachable, audit);
         }
         Result result = inTransaction(audit, () -> apply(c, version, snapshot.get(), observation, actor));
-        meters.counter("order_reconciliation_runs", "outcome", result.outcome()).increment();
+        meters.counter("reconciliation_runs", "outcome", result.outcome()).increment();
         return result;
     }
 
@@ -223,7 +223,7 @@ public class ReconciliationService {
                 cases.awaitOperator(c.id(), version, "INTENT_UNAVAILABLE", observationJson(Map.of("detail",
                         invalid.get())));
                 event(c.id(), "INTENT_UNAVAILABLE", actor, Map.of("detail", invalid.get()));
-                meters.counter("order_reconciliation_runs", "outcome", "INTENT_UNAVAILABLE").increment();
+                meters.counter("reconciliation_runs", "outcome", "INTENT_UNAVAILABLE").increment();
                 audit.record(INTENT_UNAVAILABLE);
                 return Optional.<Snapshot>empty();
             }
@@ -248,7 +248,7 @@ public class ReconciliationService {
             }
             audit.record(result);
         });
-        meters.counter("order_reconciliation_runs", "outcome", "UNREACHABLE").increment();
+        meters.counter("reconciliation_runs", "outcome", "UNREACHABLE").increment();
         return result;
     }
 
@@ -663,7 +663,7 @@ public class ReconciliationService {
             cases.awaitOperator(c.id(), version, "INTENT_UNAVAILABLE", null);
             event(c.id(), "QUARANTINED", actor, Map.of("sagaId", c.sagaId().toString(), "snapshotVersion",
                     sagaVersion, "previousStatus", raw));
-            meters.counter("order_sagas_quarantined").increment();
+            meters.counter("saga_quarantines").increment();
             return Result.of("QUARANTINED", null, "Saga " + c.sagaId() + " quarantined");
         });
     }

@@ -1,0 +1,12 @@
+# Dashboards as code (PROJECT_SPEC.md §10): every JSON file under /var/lib/grafana/dashboards.
+# Changes made in the UI are not saved; edit the JSON in infra/docker/observability/grafana/dashboards.
+apiVersion: 1
+providers:
+  - name: dcp
+    folder: Distributed Commerce Platform
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 60
+    options:
+      path: /var/lib/grafana/dashboards

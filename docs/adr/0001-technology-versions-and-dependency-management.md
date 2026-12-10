@@ -146,7 +146,7 @@ These are **unresolved** and must not be added to a POM until verified against o
 | Resilience4j | **Resolved locally:** managed by Spring Cloud 2026.0.0 (`resilience4j-core` 2.4.0, `spring-cloud-starter-circuitbreaker-resilience4j` 5.1.0). Do not pin separately. | Phase 2/4 |
 | jqwik (property-based testing) version | Unresolved (not managed by Boot or Cloud). | Phase 4/5 |
 | Spring Cloud Gateway starter | **Resolved (Phase 1): WebFlux variant** (`spring-cloud-starter-gateway-server-webflux` 5.1.0, managed). See ADR-0004. | Phase 1 |
-| OpenTelemetry approach (Q2) and versions | Open question in spec. | Phase 7 |
+| OpenTelemetry approach (Q2) and versions | **Resolved (Phase 7): Micrometer Tracing on the OpenTelemetry bridge** via `spring-boot-starter-opentelemetry` (Boot-managed: Micrometer Tracing 1.8.0, OpenTelemetry 1.68.0), no Java agent. See ADR-0010. | Phase 7 |
 | Mapping library (Q4) | **Resolved (Phase 1): hand-written mappers**, no mapping library. See ADR-0004. | Phase 1 |
 | Spring Cloud compatibility table row for 2026.0.x | Re-check when spring.io updates the table. | Next ADR review |
 

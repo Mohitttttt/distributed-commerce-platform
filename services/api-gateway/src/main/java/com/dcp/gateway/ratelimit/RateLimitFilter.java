@@ -14,6 +14,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.cloud.gateway.filter.GatewayFilterChain;
+import org.springframework.cloud.gateway.route.Route;
+import org.springframework.cloud.gateway.support.ServerWebExchangeUtils;
 import org.springframework.cloud.gateway.filter.GlobalFilter;
 import org.springframework.core.Ordered;
 import org.springframework.http.HttpStatus;
@@ -61,6 +63,12 @@ public final class RateLimitFilter implements GlobalFilter, Ordered {
         return Ordered.HIGHEST_PRECEDENCE + 10;
     }
 
+    /** The matched gateway route's id, for {@code rate_limit_rejections_total{route}} (§10). */
+    private static String routeId(ServerWebExchange exchange) {
+        Route route = exchange.getAttribute(ServerWebExchangeUtils.GATEWAY_ROUTE_ATTR);
+        return route == null ? "unmatched" : route.getId();
+    }
+
     @Override
     public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
         boolean authRoute = exchange.getRequest().getPath().value().startsWith(AUTH_PREFIX);
@@ -89,6 +97,7 @@ public final class RateLimitFilter implements GlobalFilter, Ordered {
                     Counter.builder("rate_limit_rejections")
                             .description("Requests rejected by a rate limiter")
                             .tag("limiter", authRoute ? "gateway-auth" : "gateway-api")
+                            .tag("route", routeId(exchange))
                             .tag("store", fallbackActive.get() == 1 ? "local" : "redis")
                             .register(meters).increment();
                     long retrySeconds = Math.max(1, (decision.retryAfter().toMillis() + 999) / 1000);

@@ -137,3 +137,49 @@ springdoc:
 logging:
   level:
     root: INFO
+---
+# Observability (PROJECT_SPEC.md §10, ADR-0010). Traces: W3C context over HTTP and RabbitMQ, OTLP
+# to the OTel Collector when DCP_TRACING_EXPORT_ENABLED=true (the observability profile), 100 %
+# sampled locally. Metrics are scraped by Prometheus, so OTLP metric and log export stay off.
+# Logs: one JSON object per line with timestamp, level, service, traceId, spanId, correlationId,
+# logger and message.
+management:
+  tracing:
+    sampling:
+      probability: ${DCP_TRACING_SAMPLING_PROBABILITY:1.0}
+    export:
+      enabled: ${DCP_TRACING_EXPORT_ENABLED:false}
+  opentelemetry:
+    tracing:
+      export:
+        otlp:
+          endpoint: ${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:http://localhost:4318/v1/traces}
+  otlp:
+    metrics:
+      export:
+        enabled: false
+  metrics:
+    distribution:
+      percentiles-histogram:
+        "[http.server.requests]": true
+  logging:
+    export:
+      otlp:
+        enabled: false
+  endpoint:
+    health:
+      group:
+        readiness:
+          include: readinessState,db,rabbit
+        liveness:
+          include: livenessState
+logging:
+  structured:
+    format:
+      console: ${DCP_LOG_FORMAT:logstash}
+    json:
+      add:
+        service: ${spring.application.name}
+      rename:
+        "[@timestamp]": timestamp
+        logger_name: logger

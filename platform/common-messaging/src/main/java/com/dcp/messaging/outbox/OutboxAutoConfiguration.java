@@ -1,5 +1,6 @@
 package com.dcp.messaging.outbox;
 
+import com.dcp.messaging.tracing.MessageTracing;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
 import org.springframework.amqp.rabbit.connection.ConnectionFactory;
@@ -34,8 +35,9 @@ public class OutboxAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean
     OutboxWriter outboxWriter(JdbcTemplate jdbc, JsonMapper json, ObjectProvider<Clock> clock,
-                              OutboxProperties properties) {
-        return new OutboxWriter(jdbc, json, clock.getIfAvailable(Clock::systemUTC), properties);
+                              OutboxProperties properties, ObjectProvider<MessageTracing> tracing) {
+        return new OutboxWriter(jdbc, json, clock.getIfAvailable(Clock::systemUTC), properties,
+                tracing.getIfAvailable(() -> MessageTracing.NONE));
     }
 
     @Bean
@@ -49,10 +51,17 @@ public class OutboxAutoConfiguration {
     @ConditionalOnMissingBean
     @ConditionalOnBean(ConnectionFactory.class)
     OutboxRelay outboxRelay(OutboxStore store, ConnectionFactory connectionFactory, OutboxProperties properties,
-                            ObjectProvider<MeterRegistry> meters) {
+                            ObjectProvider<MeterRegistry> meters, ObjectProvider<MessageTracing> tracing) {
         OutboxPublisher publisher = new OutboxPublisher(new RabbitTemplate(connectionFactory),
-                properties.confirmTimeout());
+                properties.confirmTimeout(), tracing.getIfAvailable(() -> MessageTracing.NONE));
         return new OutboxRelay(store, publisher, properties, meters.getIfAvailable());
+    }
+
+    /** Registered on the service's meter registry when it has one (resolved lazily, so ordering is moot). */
+    @Bean
+    @ConditionalOnMissingBean
+    OutboxGauges outboxGauges(JdbcTemplate jdbc, ObjectProvider<MeterRegistry> meters) {
+        return new OutboxGauges(jdbc, meters.getIfAvailable());
     }
 
     @Bean

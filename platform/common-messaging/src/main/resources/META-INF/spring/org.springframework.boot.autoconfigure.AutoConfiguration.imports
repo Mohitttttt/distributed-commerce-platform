@@ -1,2 +1,3 @@
 com.dcp.messaging.outbox.OutboxAutoConfiguration
 com.dcp.messaging.inbox.InboxAutoConfiguration
+com.dcp.messaging.tracing.MessageTracingAutoConfiguration

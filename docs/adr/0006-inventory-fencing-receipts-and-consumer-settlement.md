@@ -79,7 +79,7 @@ implementation choices open:
   receipt. It never inherits another operation's reply.
 - Receipts and `stock_movement` are append-only. Triggers reject any `UPDATE` or `DELETE`.
 - A stale command (generation below the accepted one) is replied to with
-  `StaleSagaCommandRejected`, counted in `inventory_stale_commands`, and recorded as a receipt with
+  `StaleSagaCommandRejected`, counted in `stale_saga_commands_rejected_total{participant}` (named `inventory_stale_commands` until Phase 7, renamed to the PROJECT_SPEC.md §10 name), and recorded as a receipt with
   outcome `StaleSagaCommandRejected` and reason `STALE_GENERATION`. Nothing else changes.
   - If that exact operation already has a receipt (it succeeded before the fence and is redelivered
     now), the receipt is kept (`ON CONFLICT DO NOTHING`). The rejection never overwrites or

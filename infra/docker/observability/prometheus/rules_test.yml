@@ -1,0 +1,163 @@
+# promtool test rules rules_test.yml — every alert in rules.yml fires on its condition and stays
+# silent otherwise.
+rule_files:
+  - rules.yml
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'rabbitmq_detailed_queue_messages{queue="order.replies.q.dlq",vhost="dcp"}'
+        values: "0 2 2 2"
+      - series: 'rabbitmq_detailed_queue_messages{queue="order.replies.q",vhost="dcp"}'
+        values: "50 50 50 50"
+      - series: 'outbox_publish_lag_seconds{service="order-service"}'
+        values: "0 90 120 150 180"
+      - series: 'outbox_publish_lag_seconds{service="catalog-service"}'
+        values: "1 1 1 1 1"
+    promql_expr_test:
+      - expr: dlq_messages
+        eval_time: 2m
+        exp_samples:
+          - labels: 'dlq_messages{queue="order.replies.q.dlq"}'
+            value: 2
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: DeadLetterQueueNotEmpty
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: DeadLetterQueueNotEmpty
+        exp_alerts:
+          - exp_labels: {severity: warning, queue: order.replies.q.dlq}
+            exp_annotations:
+              summary: "order.replies.q.dlq holds 2 dead-lettered message(s)"
+              description: "A message was rejected permanently or exhausted its delivery limit (ADR-0003). Inspect it, fix the cause, then replay or discard it."
+      - eval_time: 4m
+        alertname: OutboxPublishLagHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, service: order-service}
+            exp_annotations:
+              summary: "order-service: oldest unpublished outbox message is 3m 0s old"
+              description: "The outbox relay is not publishing: broker unreachable, relay stopped, or messages failing repeatedly."
+
+  - interval: 1m
+    input_series:
+      - series: 'reconciliation_cases_unresolved{service="order-service",status="OPEN"}'
+        values: "1x10"
+      - series: 'reconciliation_cases_unresolved{service="order-service",status="CLAIMED"}'
+        values: "0x10"
+      - series: 'reconciliation_cases_unresolved{service="order-service",status="AWAITING_OPERATOR"}'
+        values: "0 1x9"
+      - series: 'payment_order_mismatches{service="order-service"}'
+        values: "0 0 1"
+      - series: 'participant_generation_mismatches{service="order-service"}'
+        values: "0 0 0 2"
+      - series: 'stale_saga_commands_rejected_total{service="payment-service",participant="payment-service",command="CapturePayment"}'
+        values: "0 1 2 3 4 5 6"
+      - series: 'saga_fence_operations_total{service="order-service",participant="inventory",outcome="deadline_passed"}'
+        values: "0 0 1 1"
+      - series: 'saga_fence_operations_total{service="order-service",participant="payment",outcome="accepted"}'
+        values: "0 5 10 15"
+      - series: 'inventory_reservations_expired_total{service="inventory-service"}'
+        values: "0 0 1 1"
+      - series: 'saga_handoffs_total{service="order-service",trigger="INSUFFICIENT_LEASE"}'
+        values: "0 0 1 1"
+      - series: 'saga_handoffs_total{service="order-service",trigger="CANCEL_REQUESTED"}'
+        values: "0 3 6 9"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ReconciliationCaseUnresolved
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: ReconciliationCaseUnresolved
+        exp_alerts:
+          - exp_labels: {severity: warning, service: order-service}
+            exp_annotations:
+              summary: "1 reconciliation case(s) still being resolved automatically"
+      - eval_time: 0m
+        alertname: ReconciliationCaseAwaitingOperator
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: ReconciliationCaseAwaitingOperator
+        exp_alerts:
+          - exp_labels: {severity: critical, service: order-service}
+            exp_annotations:
+              summary: "1 reconciliation case(s) need an operator decision"
+              description: "Automatic resolution stopped (AWAITING_OPERATOR). Resolve via the admin case API."
+      - eval_time: 2m
+        alertname: PaymentOrderMismatch
+        exp_alerts:
+          - exp_labels: {severity: critical, service: order-service}
+            exp_annotations:
+              summary: "1 final order(s) whose payment or stock violates I1-I4"
+      - eval_time: 3m
+        alertname: ParticipantGenerationMismatch
+        exp_alerts:
+          - exp_labels: {severity: critical, service: order-service}
+            exp_annotations:
+              summary: "2 unresolved INTENT_CONFLICT case(s): a participant reported an unexpected saga generation"
+      - eval_time: 3m
+        alertname: StaleSagaCommandsRepeated
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: StaleSagaCommandsRepeated
+        exp_alerts:
+          - exp_labels: {severity: warning, service: payment-service, participant: payment-service}
+            exp_annotations:
+              summary: "payment-service rejected 6 stale saga commands in 10 minutes"
+      - eval_time: 3m
+        alertname: SagaFenceDeadlinePassed
+        exp_alerts:
+          - exp_labels: {severity: warning, service: order-service, participant: inventory}
+            exp_annotations:
+              summary: "A inventory fence was not acknowledged within its deadline"
+      - eval_time: 3m
+        alertname: InventoryReservationExpired
+        exp_alerts:
+          - exp_labels: {severity: warning, service: inventory-service}
+            exp_annotations:
+              summary: "1 inventory reservation(s) expired before commit"
+      - eval_time: 3m
+        alertname: SagaHandoffInsufficientLease
+        exp_alerts:
+          - exp_labels: {severity: warning, service: order-service}
+            exp_annotations:
+              summary: "An order was cancelled because its reservation lease was too short to commit"
+
+  - interval: 1m
+    input_series:
+      - series: 'rate_limiter_fallback_active{service="api-gateway"}'
+        values: "0 1 1 1"
+      - series: 'rate_limiter_fallback_active{service="identity-service"}'
+        values: "0 0 0 0"
+      - series: 'http_server_requests_seconds_count{service="order-service",status="500"}'
+        values: "0+10x10"
+      - series: 'http_server_requests_seconds_count{service="order-service",status="200"}'
+        values: "0+90x10"
+      - series: 'http_server_requests_seconds_count{service="catalog-service",status="500"}'
+        values: "0+1x10"
+      - series: 'http_server_requests_seconds_count{service="catalog-service",status="200"}'
+        values: "0+99x10"
+      - series: 'up{job="dcp-services",application="payment-service",instance="host.docker.internal:8085"}'
+        values: "1 0 0 0"
+      - series: 'up{job="dcp-services",application="order-service",instance="host.docker.internal:8084"}'
+        values: "1 1 1 1"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: RateLimiterFallbackActive
+        exp_alerts:
+          - exp_labels: {severity: warning, service: api-gateway}
+            exp_annotations:
+              summary: "api-gateway rate limiting runs on local per-instance limits: Valkey unreachable"
+      - eval_time: 10m
+        alertname: HighErrorRate
+        exp_alerts:
+          - exp_labels: {severity: critical, service: order-service}
+            exp_annotations:
+              summary: "order-service: 10% of requests fail with 5xx"
+      - eval_time: 3m
+        alertname: ServiceDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: dcp-services, application: payment-service, instance: "host.docker.internal:8085"}
+            exp_annotations:
+              summary: "payment-service is not answering its metrics scrape"

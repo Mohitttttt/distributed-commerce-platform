@@ -1,5 +1,6 @@
 package com.dcp.messaging.inbox;
 
+import com.dcp.messaging.tracing.MessageTracing;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.amqp.core.AcknowledgeMode;
 import org.springframework.amqp.rabbit.connection.ConnectionFactory;
@@ -35,9 +36,10 @@ public class InboxAutoConfiguration {
     @ConditionalOnBean(InboxHandlers.class)
     InboxDispatcher inboxDispatcher(InboxHandlers handlers, JdbcTemplate jdbc,
                                     PlatformTransactionManager transactionManager, JsonMapper json,
-                                    InboxProperties properties, ObjectProvider<MeterRegistry> meters) {
+                                    InboxProperties properties, ObjectProvider<MeterRegistry> meters,
+                                    ObjectProvider<MessageTracing> tracing) {
         return new InboxDispatcher(handlers, jdbc, new TransactionTemplate(transactionManager), json,
-                properties.consumer(), meters.getIfAvailable());
+                properties.consumer(), meters.getIfAvailable(), tracing.getIfAvailable(() -> MessageTracing.NONE));
     }
 
     @Bean
