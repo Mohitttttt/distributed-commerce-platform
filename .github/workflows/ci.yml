@@ -25,7 +25,13 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  MAVEN_ARGS: -B -ntp
+  # Maven Central throttles shared runner IPs (429/503). The resolver's default is 3 retries 5 s
+  # apart; give it 8, from 10 s apart (backing off, capped at 2 min), before a build fails.
+  MAVEN_ARGS: >-
+    -B -ntp
+    -Daether.transport.http.retryHandler.count=8
+    -Daether.transport.http.retryHandler.interval=10000
+    -Daether.transport.http.retryHandler.intervalMax=120000
 
 jobs:
   verify:
@@ -50,7 +56,7 @@ jobs:
       - name: Summarize the failure
         if: failure()
         run: |
-          summary="$(grep -E '^\[ERROR\]' verify.log | grep -vE '^\[ERROR\] *$|Help 1|re-run Maven|-> \[Help' | head -40 | cut -c1-300 || true)"
+          summary="$(grep -E '^\[ERROR\]' verify.log | grep -vE '^\[ERROR\] *$|^\[ERROR\] *-> \[Help|^\[ERROR\] \[Help|re-run Maven|For more information about the errors|-X switch' | head -40 | cut -c1-300 || true)"
           summary="${summary:-no [ERROR] lines in verify.log; see the full log}"
           summary="${summary//'%'/'%25'}"
           summary="${summary//$'\r'/'%0D'}"
@@ -227,7 +233,7 @@ jobs:
       - name: Summarize the failure
         if: failure()
         run: |
-          summary="$(grep -E '^\[ERROR\]' e2e.log | grep -vE '^\[ERROR\] *$|Help 1|re-run Maven|-> \[Help' | head -40 | cut -c1-300 || true)"
+          summary="$(grep -E '^\[ERROR\]' e2e.log | grep -vE '^\[ERROR\] *$|^\[ERROR\] *-> \[Help|^\[ERROR\] \[Help|re-run Maven|For more information about the errors|-X switch' | head -40 | cut -c1-300 || true)"
           summary="${summary:-no [ERROR] lines in e2e.log; see the full log}"
           summary="${summary//'%'/'%25'}"
           summary="${summary//$'\r'/'%0D'}"
