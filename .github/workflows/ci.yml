@@ -212,9 +212,16 @@ jobs:
         run: |
           set -a; . infra/docker/.env; set +a
           export E2E_ADMIN_EMAIL="$IDENTITY_BOOTSTRAP_ADMIN_EMAIL" E2E_ADMIN_PASSWORD="$IDENTITY_BOOTSTRAP_ADMIN_PASSWORD"
-          ./mvnw -Pe2e -pl e2e-tests verify \
+          set -o pipefail
+          ./mvnw -B -Pe2e -pl e2e-tests verify \
             -De2e.gateway=http://localhost:8080 \
-            "-De2e.control=bash e2e-tests/scripts/compose-services.sh {action} {service}"
+            "-De2e.control=bash e2e-tests/scripts/compose-services.sh {action} {service}" 2>&1 | tee e2e.log
+      - name: Summarize the failure
+        if: failure()
+        run: |
+          summary="$(grep -E '^\[ERROR\]' e2e.log | grep -vE '^\[ERROR\] *$|Help 1|re-run Maven|-> \[Help' | head -40 | cut -c1-300)"
+          summary="${summary//'%'/'%25'}"
+          echo "::error title=e2e failed::${summary//$'\n'/%0A}"
       - name: Service logs
         if: failure()
         run: docker compose -f infra/docker/docker-compose.yml --profile services logs --no-color --tail 300 > "$RUNNER_TEMP/compose.log" || true
